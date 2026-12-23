@@ -129,7 +129,7 @@ OpenAi::new("http://localhost:11434/v1", "qwen3", "")          // any server wit
 - Claude Opus 5.6 needs 30 days of data retention at Anthropic. Organizations with zero retention can use `claude-opus-5-5`.
 - For another provider, implement [`Model`](../src/model.rs), which has three methods.
 
-`HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` and `SSL_CERT_DIR` work as usual.
+`HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` and `SSL_CERT_DIR` work as usual. To trust only your own authority, set both of the last two, since each replaces just one of the places where OpenSSL looks.
 
 ## Watch a run
 

@@ -6,4 +6,9 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --quiet -- -D warnings
 cargo test --workspace --quiet
 kernel/to_rust.sh --check
-if [ -n "${ANTT:-}" ]; then model/check.sh; else echo "skipped the proofs: ANTT isn't set"; fi
+if [ -d ../rattle/rattle ] && command -v bazel > /dev/null; then
+  bazel run //kernel:cabasa_kernel.dev
+else
+  echo "skipped the proofs of the code: no Bazel, or no Rattle in ../rattle"
+fi
+if [ -n "${ANTT:-}" ]; then model/check.sh; else echo "skipped the proofs of the model: ANTT isn't set"; fi

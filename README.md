@@ -1,8 +1,8 @@
 # Cabasa
 
-Cabasa is an agent framework whose limits and approvals hold. It is made for [Rattle](https://github.com/anthropics/rattle), Anthropic's verified language, and it builds today with an ordinary Rust compiler.
+Cabasa is an agent framework whose limits and approvals hold. It is made for [Rattle](https://github.com/anthropics/rattle), Anthropic's verified language, and the same source also builds with an ordinary Rust compiler.
 
-Most agent frameworks treat a budget or an approval as a feature of the loop. In Cabasa a small core decides on every model request and every tool call, and nothing else may. The rules of that core are proved by machine, for every possible sequence of steps:
+Most agent frameworks treat a budget or an approval as a feature of the loop. In Cabasa a small core decides on every model request and every tool call, and nothing else may. Its code is proved by Rattle's compiler, and its rules hold for every possible sequence of steps:
 
 - A run never commits more than its limits on turns, tool calls, tokens and money.
 - A tool starts only if the policy allowed the call or a person approved it. Each grant is good for one start, unless you marked the tool as safe to repeat.
@@ -14,6 +14,8 @@ Most agent frameworks treat a budget or an approval as a feature of the loop. In
 > **Status: 0.1, a first version.** Rattle itself is a research preview, and its authors say not to deploy it. Cabasa has been tested against mock model servers, not yet against a paid model API. Try it, but don't hand it anything that matters yet.
 
 ## Try it in a minute
+
+This uses the Rust compiler. [Cabasa and Rattle](docs/rattle.md) shows the build with Rattle.
 
 You need Rust 1.89 or later, and OpenSSL 3 with its headers (`libssl-dev` or `openssl-devel`). This needs no API key:
 
@@ -90,7 +92,7 @@ These measure the framework, not the model, and Cabasa was built with the Rust c
 - [Policies](docs/policy.md): the file format
 - [Safety](docs/safety.md): what is proved, what is tested, what is trusted
 - [Architecture](docs/architecture.md): how the parts fit, and the journal's format
-- [Cabasa and Rattle](docs/rattle.md): what works in Rattle today, and related projects
+- [Cabasa and Rattle](docs/rattle.md): building and proving it with Rattle, and related projects
 - [Benchmarks](docs/benchmarks.md)
 - [Roadmap](docs/roadmap.md)
 

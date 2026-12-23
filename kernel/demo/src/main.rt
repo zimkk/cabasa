@@ -1,4 +1,4 @@
-//! Uses the core, and ends with 42 if each step gives what it should. See docs/rattle.md.
+//! Uses the core, and ends with 42 if each step gives what it should. Its build is a proof of the whole program.
 
 use cabasa_kernel::{Amount, Ledger, Meter, Stage, Step, Verdict};
 

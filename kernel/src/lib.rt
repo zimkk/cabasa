@@ -26,7 +26,9 @@ impl Meter {
     }
 
     /// What can still be held.
-    pub fn left(self) -> u64 {
+    pub fn left(self) -> u64
+        ensures { result ≡ specs.left self }
+    {
         if self.over > 0 || self.spent > self.limit {
             return 0;
         }
@@ -39,19 +41,27 @@ impl Meter {
 
     /// Sets an amount aside before work starts, or refuses.
     pub fn hold(self, amount: u64) -> Option<Meter>
+        ensures exact { result ≡ specs.hold self amount }
         ensures fits { (m : _) → result ≡ Some m → m.spent + m.held ≤ m.limit }
     {
-        if amount > self.left() || self.over > 0 {
+        if self.over > 0 || self.spent > self.limit {
             return None;
         }
-        if self.held > self.limit || amount > self.limit - self.held {
+        let unspent = self.limit - self.spent;
+        if self.held > unspent || amount > unspent - self.held {
             return None;
         }
         Some(Meter { limit: self.limit, spent: self.spent, held: self.held + amount, over: 0 })
     }
 
     /// Ends work that held `held` and used `used`.
-    pub fn settle(self, held: u64, used: u64) -> Meter {
+    pub fn settle(self, held: u64, used: u64) -> Meter
+        ensures limit { result.limit ≡ self.limit }
+        ensures frees { result.held ≡ self.held - held }
+        ensures fits { self.spent + self.held ≤ self.limit → result.spent + result.held ≤ result.limit }
+        ensures counts { self.spent ≤ self.limit → self.over + used < 2 ^ 64 → result.spent + result.over ≡ self.spent + self.over + used }
+        ensures remembers { 0 < self.over → 0 < result.over }
+    {
         let kept = if held > self.held { 0 } else { self.held - held };
         let committed = if self.spent > self.limit { self.limit } else { self.spent };
         let unspent = self.limit - committed;
@@ -106,7 +116,9 @@ impl Ledger {
     }
 
     /// Holds all four amounts, or none of them.
-    pub fn hold(self, amount: Amount) -> Option<Ledger> {
+    pub fn hold(self, amount: Amount) -> Option<Ledger>
+        ensures { (l : _) → result ≡ Some l → specs.Fits l }
+    {
         let turns = match self.turns.hold(amount.turns) {
             Some(meter) => meter,
             None => return None,
@@ -126,7 +138,9 @@ impl Ledger {
         Some(Ledger { turns: turns, calls: calls, tokens: tokens, cost: cost })
     }
 
-    pub fn settle(self, held: Amount, used: Amount) -> Ledger {
+    pub fn settle(self, held: Amount, used: Amount) -> Ledger
+        ensures { specs.Fits self → specs.Fits result }
+    {
         Ledger {
             turns: self.turns.settle(held.turns, used.turns),
             calls: self.calls.settle(held.calls, used.calls),

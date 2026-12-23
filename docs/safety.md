@@ -19,17 +19,33 @@
 
 To see that the theorems have teeth, we broke the model in six ways, such as a settlement that forgets the excess. The checker refused all six.
 
+## Proved of the code itself
+
+The contracts in [`kernel/src/lib.rt`](../kernel/src/lib.rt) are proved by Rattle's own compiler, for every input and with no axiom of ours. So this is about the code that runs in a Rattle build, not about a model of it.
+
+| Function | Contract |
+|---|---|
+| `Meter::hold` | Gives exactly what `specs.hold` says, and the result fits the limit |
+| `Meter::settle` | Keeps the limit, frees what was held, still fits, counts all that was used, and never forgets that something went over |
+| `Ledger::hold`, `Ledger::settle` | All four meters still fit |
+| `Verdict::and`, `Stage::next` | Are exactly the tables in [`kernel/specs`](../kernel/specs/Lib.antt), which are those of the model |
+
+Each function is also proved never to panic, never to overflow and always to return. When we broke the code on purpose, as by letting a waiting call start, the compiler refused it.
+
+`bazel build //kernel/demo` makes a program from the core. Rattle gives it a full verdict, which covers its machine code too, and lists no axioms.
+
 ## Tested
 
-- **The code is the model.** [`kernel/src/lib.rt`](../kernel/src/lib.rt) is the core. A test compares its table of steps with the model's text, all 126 cases, and its meters with the model's formulas for all small numbers and at the edges.
-- **The code compiles in Rattle.** Rattle's bootstrap compiler turns it into a program that gives the expected results. That compiler ran with `--unproved`, so it checked no contracts.
+- **The specifications are the model.** A test compares the code's table of steps with the model's text, all 126 cases, and its meters with the model's formulas for all small numbers and at the edges.
+- **The framework runs in Rattle.** Its full compiler takes all of `src/` unchanged, and the 39 tests of agents, policies, parsers and the network pass in that build. The tests that start other processes can't run there, since Rattle can't start one.
 - **The rest of the framework** has tests for approvals in another process, a process killed inside a tool, changed journals, limits within one turn, broken HTTP, wrong certificates, links that lead out of a folder, and MCP servers made with versions 1 and 2 of the official SDK.
 
 ## Not proved
 
-- **The contracts in `lib.rt` haven't been checked.** That needs Rattle's full compiler, which takes hours to build on a large machine. The specifications in `kernel/specs` haven't been through it either, and the proofs are still to be written.
-- **The framework around the core is ordinary code.** The loop, the journal, JSON, HTTP and the policy matcher are tested, not proved. What they must get right is to ask the core. Each step goes through one function, [`State::apply`](../src/state.rs), live and on replay, so there is one place to review.
+- **The framework around the core.** The loop, the journal, JSON, HTTP and the policy matcher are tested, not proved, also in a Rattle build, which skips proofs for them. What they must get right is to ask the core. Each step goes through one function, [`State::apply`](../src/state.rs), live and on replay, so there is one place to review.
+- **A build with the Rust compiler** uses the core with its contracts removed. The code is the same, but rustc proves nothing about it.
 - **OpenSSL, the operating system and your tools** are trusted. A tool that says it only reads and then writes gets past the policy.
+- **Rattle itself** is a research preview. We used a compiler that we built from its source, and trust it and its proof checker.
 
 ## What the journal shows
 

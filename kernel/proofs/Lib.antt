@@ -1,0 +1,5 @@
+-- Every goal of src/lib.rt is within reach of the library's tactic.
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

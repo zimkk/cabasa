@@ -1,8 +1,25 @@
 -- What the contracts in src/lib.rt say. The same tables as in model/src, over the crate's own types.
-from RattleGenerated.Prelude use Bool, None, Option, Some, false, true
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, false, leb, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌≤◌
 from Rattle.cabasa_kernel.types use
-    Allow, Approve, Ask, Cleared, Deny, Finish, Finished, Lose, Proposed, Refused, Reject, Repeat, Rule, Stage,
-    Start, Started, Step, Unknown, Verdict, Waiting
+    Allow, Approve, Ask, Cleared, Deny, Finish, Finished, Ledger, Lose, Meter, Proposed, Refused, Reject, Repeat,
+    Rule, Stage, Start, Started, Step, Unknown, Verdict, Waiting
+
+abbrev pub left : Meter → ℕ
+left m = cond (leb m.over 0) (m.limit - (m.spent + m.held)) 0
+
+-- As `may_hold` and `hold` of the model.
+abbrev pub hold : Meter → ℕ → Option Meter
+hold m amount =
+  cond
+    (leb m.over 0 && leb (m.spent + m.held + amount) m.limit)
+    (Some (record { limit = m.limit; spent = m.spent; held = m.held + amount; over = 0 }))
+    None
+
+-- The invariant of the model, `Sound`, for all four.
+abbrev pub Fits : Ledger → Type 0
+Fits l =
+    (l.turns.spent + l.turns.held ≤ l.turns.limit) × (l.calls.spent + l.calls.held ≤ l.calls.limit)
+    × (l.tokens.spent + l.tokens.held ≤ l.tokens.limit) × (l.cost.spent + l.cost.held ≤ l.cost.limit)
 
 abbrev pub stricter : Verdict → Verdict → Verdict
 stricter Deny _ = Deny

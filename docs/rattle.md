@@ -2,36 +2,37 @@
 
 [Rattle](https://github.com/anthropics/rattle) is Anthropic's language in which a function's contract is proved when it compiles. It came out in December 2026 as a research preview. Its README says that it isn't for deployment, that it isn't maintained, and that it takes no contributions. Building its compiler takes hours on a large machine.
 
-An enterprise can't build on that yet. So Cabasa takes the part that gains most from proof, the core that guards money and side effects, to Rattle now, and keeps everything usable with a Rust compiler.
+An enterprise can't build on that yet. So the same source builds with both compilers: with Rattle, which proves the core that guards money and side effects, and with Rust, which anyone has.
 
 | | Today |
 |---|---|
-| The core's rules | Proved in AnTT, for every sequence of steps |
-| The core, `kernel/src/lib.rt` | Written in Rattle, compiled by its bootstrap compiler, run |
-| The core's contracts | Written, not yet checked |
-| The framework, `src/*.rs` | Written for the common part of Rust and Rattle's Rust dialect. **Not yet compiled with Rattle** |
+| The core's rules, `model/` | Proved in AnTT, for every sequence of steps |
+| The core's code, `kernel/src/lib.rt` | Written in Rattle, and its contracts proved by Rattle's compiler |
+| The framework, `src/*.rs` | Compiles in Rattle's Rust dialect, unchanged, and passes its tests there. It has no proofs |
+| HTTPS | Works through OpenSSL, which no theorem covers |
 
 `kernel/rust/lib.rs` is made from `lib.rt` by `kernel/to_rust.sh`, which removes the contracts. `kernel/to_rust.sh --check` shows that it is up to date.
 
-## Compile the core with the bootstrap compiler
+## Build it with Rattle
 
-Follow Rattle's `reference/stage0` to build AnTT. Then list the crates and run it, which takes about 15 minutes on four cores:
+Build Rattle's compiler as its README says, in a folder `rattle` beside this one. This needs Bazel. Then:
 
 ```sh
-cat > crates <<END
-core $RATTLE/library/core/src/lib.rt
-cabasa_kernel $CABASA/kernel/src/lib.rt
-app $CABASA/kernel/tests/main.rt cabasa_kernel
-END
-$RATTLE/reference/stage0/stage0.sh --unproved crates app.out
-./app.out; echo $?     # 42
+bazel run //kernel:cabasa_kernel.dev    # prove the core: minutes at first, then seconds
+bazel build //kernel/demo:demo           # a small program with the core, proved down to its machine code
+bazel build //:cli //:chat              # the command line and the chat example, unproved
+bazel-bin/chat some-folder
 ```
+
+Your own agent is a `rattle_binary` like `chat` in [BUILD.bazel](../BUILD.bazel).
+
+If Bazel's registry isn't reachable, put this into Rattle's `user.bazelrc`: `common --registry=https://raw.githubusercontent.com/bazelbuild/bazel-central-registry/main/` and `common --lockfile_mode=off`.
 
 ## Next steps in Rattle
 
-1. Compile `src/` with the full compiler, and fix what the dialect doesn't take.
-2. Check the core's contracts, and write the proofs in `kernel/proofs`.
-3. Move `State::apply` into the core, so that the proof covers how a run uses it.
+1. Move `State::apply` into the core, so that the proof covers how a run uses it.
+2. Prove that the journal's reader accepts only what its writer wrote.
+3. Prove the policy matcher: the strictest rule wins, for any policy.
 
 ## Related projects
 

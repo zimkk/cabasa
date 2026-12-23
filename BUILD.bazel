@@ -1,0 +1,59 @@
+# The whole framework and its command line, without proofs, since it calls OpenSSL.
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+exports_files(["src/bin/cabasa.rs"])
+
+cc_library(
+    name = "openssl",
+    linkopts = [
+        "-lssl",
+        "-lcrypto",
+    ],
+)
+
+rattle_library(
+    name = "cabasa",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    cc_deps = [":openssl"],
+    crate_env = {"CARGO_PKG_VERSION": "0.1.0"},
+    crate_features = ["tls"],
+    proved = False,
+    root = "src/lib.rs",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//kernel:cabasa_kernel",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "cli",
+    srcs = ["src/bin/cabasa.rs"],
+    cc_deps = [":openssl"],
+    crate_env = {
+        "CARGO_MANIFEST_DIR": ".",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    proved = False,
+    root = "src/bin/cabasa.rs",
+    deps = [
+        ":cabasa",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "chat",
+    srcs = ["examples/chat.rs"],
+    cc_deps = [":openssl"],
+    proved = False,
+    root = "examples/chat.rs",
+    deps = [
+        ":cabasa",
+        "@rattle//library/std",
+    ],
+)

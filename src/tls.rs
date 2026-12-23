@@ -1,5 +1,6 @@
 //! TLS through the system's OpenSSL 3. Certificates and host names are always checked, and no setting turns
-//! that off. It trusts the system's authorities, or those that `SSL_CERT_FILE` or `SSL_CERT_DIR` names.
+//! that off. It trusts the system's authorities. `SSL_CERT_FILE` and
+//! `SSL_CERT_DIR` each replace one of the two places where those are kept.
 //!
 //! This is the one module with `unsafe` code. No theorem covers a program that uses it, since OpenSSL is C.
 
@@ -39,7 +40,19 @@ const SET_MIN_VERSION: c_int = 123;
 const TLS_1_2: c_long = 0x0303;
 const SET_SERVER_NAME: c_int = 55;
 const ZERO_RETURN: c_int = 6;
+const WANT_READ: c_int = 2;
+const WANT_WRITE: c_int = 3;
 const SYSCALL: c_int = 5;
+
+/// What a read or a write failed with, by OpenSSL's code for it.
+fn failed(code: c_int) -> io::Error {
+    match code {
+        WANT_READ | WANT_WRITE => io::Error::new(io::ErrorKind::TimedOut, "it took too long"),
+        SYSCALL => io::Error::other("the other side is gone"),
+        // Includes a close with no notice, which could be an attacker cutting the answer short.
+        _ => io::Error::other(last_error()),
+    }
+}
 
 struct Context(*mut c_void);
 
@@ -154,10 +167,7 @@ impl Stream for Tls {
             }
             match SSL_get_error(self.ssl, count) {
                 ZERO_RETURN => Ok(0),
-                // Includes a read that timed out.
-                SYSCALL | 2 | 3 => Err(io::Error::last_os_error()),
-                // Includes a close with no notice, which could be an attacker cutting the answer short.
-                _ => Err(io::Error::other(last_error())),
+                code => Err(failed(code)),
             }
         }
     }
@@ -169,10 +179,7 @@ impl Stream for Tls {
                 ERR_clear_error();
                 let count = SSL_write(self.ssl, rest.as_ptr() as *const c_void, at_most_int(rest.len()));
                 if count <= 0 {
-                    return match SSL_get_error(self.ssl, count) {
-                        SYSCALL | 2 | 3 => Err(io::Error::last_os_error()),
-                        _ => Err(io::Error::other(last_error())),
-                    };
+                    return Err(failed(SSL_get_error(self.ssl, count)));
                 }
                 rest = &rest[count as usize..];
             }

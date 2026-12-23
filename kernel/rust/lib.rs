@@ -36,10 +36,11 @@ impl Meter {
 
     /// Sets an amount aside before work starts, or refuses.
     pub fn hold(self, amount: u64) -> Option<Meter> {
-        if amount > self.left() || self.over > 0 {
+        if self.over > 0 || self.spent > self.limit {
             return None;
         }
-        if self.held > self.limit || amount > self.limit - self.held {
+        let unspent = self.limit - self.spent;
+        if self.held > unspent || amount > unspent - self.held {
             return None;
         }
         Some(Meter { limit: self.limit, spent: self.spent, held: self.held + amount, over: 0 })

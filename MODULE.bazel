@@ -1,0 +1,11 @@
+"""Builds and proves Cabasa with Rattle. Its repository has to be beside this one."""
+
+module(name = "cabasa")
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "rules_cc", version = "0.2.18")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

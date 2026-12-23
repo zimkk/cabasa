@@ -36,6 +36,8 @@ One run of 100 tool calls in a row, model answers at once.
 
 "Per turn" leaves out the time to start. In the last table it includes the model's 200 ms and the wait for other runs.
 
+A Rattle build without proofs was as fast in a first try: 14 to 23 ms for the whole run of 100 tool calls, against 12 to 19 ms with rustc, and 1.29 s against 1.26 s for the 200 runs. Other work ran on the machine at the time.
+
 ## Read them with care
 
 - **A real model takes seconds.** Then a few milliseconds for each turn don't matter to one user. They matter for the time to start, as in a command line tool or a serverless function, and for how many runs fit on one machine.
