@@ -1,0 +1,31 @@
+-- What the contracts in src/lib.rt say. The same tables as in model/src, over the crate's own types.
+from RattleGenerated.Prelude use Bool, None, Option, Some, false, true
+from Rattle.cabasa_kernel.types use
+    Allow, Approve, Ask, Cleared, Deny, Finish, Finished, Lose, Proposed, Refused, Reject, Repeat, Rule, Stage,
+    Start, Started, Step, Unknown, Verdict, Waiting
+
+abbrev pub stricter : Verdict → Verdict → Verdict
+stricter Deny _ = Deny
+stricter Ask Deny = Deny
+stricter Ask Ask = Ask
+stricter Ask Allow = Ask
+stricter Allow other = other
+
+abbrev pub next : Bool → Stage → Step → Option Stage
+next _ Proposed (Rule Allow) = Some Cleared
+next _ Proposed (Rule Ask) = Some Waiting
+next _ Proposed (Rule Deny) = Some Refused
+next _ Waiting (Rule Deny) = Some Refused
+next _ Waiting Approve = Some Cleared
+next _ Waiting Reject = Some Refused
+next _ Cleared (Rule Ask) = Some Waiting
+next _ Cleared (Rule Deny) = Some Refused
+next _ Cleared Reject = Some Refused
+next _ Cleared Start = Some Started
+next _ Started Finish = Some Finished
+next _ Started Lose = Some Unknown
+next _ Unknown (Rule Deny) = Some Refused
+next _ Unknown Approve = Some Cleared
+next _ Unknown Reject = Some Refused
+next true Unknown Repeat = Some Cleared
+next _ _ _ = None

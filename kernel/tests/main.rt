@@ -1,0 +1,26 @@
+//! Uses the core, and ends with 42 if each step gives what it should. See docs/rattle.md.
+
+use cabasa_kernel::{Amount, Ledger, Meter, Stage, Step, Verdict};
+
+pub fn main() -> u8 {
+    let meter = Meter::new(10);
+    let held = match meter.hold(6) { Some(m) => m, None => return 1 };
+    match held.hold(5) { Some(_) => return 2, None => {} }
+    let done = held.settle(6, 4);
+    if done.spent != 4 || done.held != 0 || done.over != 0 { return 3; }
+    let past = done.settle(0, 9);
+    if past.spent != 10 || past.over != 3 { return 4; }
+    match past.hold(0) { Some(_) => return 5, None => {} }
+    let stage = match Stage::Proposed.next(Step::Rule(Verdict::Ask), false) { Some(s) => s, None => return 6 };
+    match stage.next(Step::Start, false) { Some(_) => return 7, None => {} }
+    let stage = match stage.next(Step::Approve, false) { Some(s) => s, None => return 8 };
+    let stage = match stage.next(Step::Start, false) { Some(s) => s, None => return 9 };
+    let stage = match stage.next(Step::Lose, false) { Some(s) => s, None => return 10 };
+    match stage.next(Step::Repeat, false) { Some(_) => return 11, None => {} }
+    match stage.next(Step::Repeat, true) { Some(Stage::Cleared) => {} _ => return 12 }
+    match Stage::Cleared.next(Step::Rule(Verdict::Ask), false) { Some(Stage::Waiting) => {} _ => return 15 }
+    match Verdict::Ask.and(Verdict::Deny) { Verdict::Deny => {} _ => return 13 }
+    let ledger = Ledger::new(Amount { turns: 1, calls: 1, tokens: 5, cost: 5 });
+    match ledger.hold(Amount { turns: 1, calls: 0, tokens: 6, cost: 0 }) { Some(_) => return 14, None => {} }
+    42
+}

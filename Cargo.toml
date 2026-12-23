@@ -1,0 +1,46 @@
+[workspace]
+members = ["kernel"]
+
+[package]
+name = "cabasa"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "An agent framework with a machine-checked safety core, for Rattle and Rust"
+
+[features]
+default = ["tls"]
+# HTTPS through the system's OpenSSL 3.
+tls = []
+
+[dependencies]
+cabasa-kernel = { path = "kernel" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[[example]]
+name = "bench_mock"
+path = "bench/mock.rs"
+
+[[example]]
+name = "bench_agent"
+path = "bench/agent.rs"
+
+[workspace.lints.clippy]
+# The style is that of the common part of Rust and Rattle's dialect, where the longer form is the safe one.
+collapsible_if = "allow"
+redundant_field_names = "allow"
+question_mark = "allow"
+manual_range_contains = "allow"
+new_without_default = "allow"
+unwrap_or_default = "allow"
+new_ret_no_self = "allow"
+ptr_arg = "allow"
+implicit_saturating_sub = "allow"
+
+[lints]
+workspace = true

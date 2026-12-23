@@ -1,0 +1,892 @@
+//! The agent: a model, tools, a policy and limits, and the loop that joins them.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cabasa_kernel::{Amount, Stage};
+
+use crate::journal::Journal;
+use crate::json::Json;
+use crate::model::{Block, Message, Model, ModelError, Price, Reply, Request, Stop, ToolSpec, Usage};
+use crate::policy::Policy;
+use crate::state::{Call, State, amount_to_json, blocks_to_json, stop_to_text};
+use crate::tool::{Effect, Tool, Work};
+
+/// The most that a run may use. A run stops before a step that could go past one of these.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Requests to the model.
+    pub turns: u64,
+    pub tool_calls: u64,
+    /// All tokens, read and written, over all requests.
+    pub tokens: u64,
+    /// Millionths of a dollar. `None` sets no limit.
+    pub cost: Option<u64>,
+    /// How long one `say` or `resume` may take. It is checked between steps, and doesn't cut one off.
+    pub seconds: u64,
+}
+
+impl Limits {
+    pub fn new() -> Limits {
+        Limits { turns: 50, tool_calls: 200, tokens: 2_000_000, cost: None, seconds: 3600 }
+    }
+
+    pub fn turns(mut self, turns: u64) -> Limits {
+        self.turns = turns;
+        self
+    }
+
+    pub fn tool_calls(mut self, calls: u64) -> Limits {
+        self.tool_calls = calls;
+        self
+    }
+
+    pub fn tokens(mut self, tokens: u64) -> Limits {
+        self.tokens = tokens;
+        self
+    }
+
+    pub fn dollars(mut self, dollars: f64) -> Limits {
+        self.cost = Some((dollars * 1_000_000.0) as u64);
+        self
+    }
+
+    pub fn seconds(mut self, seconds: u64) -> Limits {
+        self.seconds = seconds;
+        self
+    }
+
+    fn amount(&self) -> Amount {
+        Amount { turns: self.turns, calls: self.tool_calls, tokens: self.tokens, cost: self.cost.unwrap_or(u64::MAX) }
+    }
+}
+
+/// What happens in a run, for a user interface or a log.
+#[derive(Clone, Debug)]
+pub enum Event<'a> {
+    /// Some of the answer's text, as it comes.
+    Text(&'a str),
+    /// A request failed and goes out again. Drop the text since the last `Replied`.
+    Retrying {
+        why: &'a str,
+        seconds: u64,
+    },
+    Replied {
+        usage: Usage,
+        cost: u64,
+    },
+    /// `verdict` is `allow`, `ask` or `deny`.
+    Decided {
+        call: &'a str,
+        tool: &'a str,
+        verdict: &'a str,
+        because: &'a str,
+    },
+    Began {
+        call: &'a str,
+        tool: &'a str,
+        input: &'a Json,
+    },
+    Finished {
+        call: &'a str,
+        tool: &'a str,
+        content: &'a str,
+        is_error: bool,
+    },
+}
+
+/// A person's answer to a call that waits.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    /// Says who approved it.
+    Approve(String),
+    /// Says who rejected it, and why. The model is told why.
+    Reject(String, String),
+    /// Pauses the run, so that someone can answer later.
+    Later,
+}
+
+type OnEvent = dyn Fn(&str, &Event<'_>) + Send + Sync;
+type Approver = dyn Fn(&Call) -> Answer + Send + Sync;
+
+pub struct Agent {
+    name: String,
+    model: Arc<dyn Model>,
+    instructions: String,
+    tools: Vec<Tool>,
+    specs: Vec<ToolSpec>,
+    policy: Policy,
+    limits: Limits,
+    max_tokens: u64,
+    max_output: usize,
+    retries: u32,
+    output: Option<Json>,
+    on_event: Option<Arc<OnEvent>>,
+    approver: Option<Arc<Approver>>,
+}
+
+pub struct Builder {
+    agent: Agent,
+}
+
+/// How a run stands when it hands back control.
+#[derive(Clone, Debug)]
+pub enum Status {
+    Done,
+    /// These calls wait for a person. Answer them, and resume.
+    Paused(Vec<Call>),
+    /// Why it stopped early.
+    Stopped(String),
+}
+
+#[derive(Clone)]
+pub struct Outcome {
+    pub status: Status,
+    /// The last answer's text.
+    pub text: String,
+    /// The last answer as JSON, if the agent has an output schema.
+    pub json: Option<Json>,
+    pub used: Amount,
+}
+
+impl std::fmt::Debug for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}: {}", self.status, self.text)
+    }
+}
+
+impl Outcome {
+    pub fn is_done(&self) -> bool {
+        matches!(self.status, Status::Done)
+    }
+}
+
+impl Agent {
+    pub fn new<M: Model + 'static>(model: M) -> Builder {
+        Agent::with(Arc::new(model))
+    }
+
+    /// Shares one model, and so its connections, among several agents.
+    pub fn with(model: Arc<dyn Model>) -> Builder {
+        Builder {
+            agent: Agent {
+                name: "agent".to_string(),
+                model: model,
+                instructions: String::new(),
+                tools: Vec::new(),
+                specs: Vec::new(),
+                policy: Policy::new(),
+                limits: Limits::new(),
+                max_tokens: 64_000,
+                max_output: 100_000,
+                retries: 4,
+                output: None,
+                on_event: None,
+                approver: None,
+            },
+        }
+    }
+
+    /// Does one task, and keeps its journal in memory.
+    pub fn run(&self, text: &str) -> Result<Outcome, String> {
+        self.start(Journal::in_memory())?.say(text)
+    }
+
+    /// Starts a run with an empty journal, or goes on with the run in it.
+    pub fn start(&self, journal: Journal) -> Result<Run<'_>, String> {
+        self.start_within(journal, self.limits, None, None)
+    }
+
+    /// The caller's approver and listener serve an agent that has none of its own.
+    fn start_within(
+        &self,
+        journal: Journal,
+        limits: Limits,
+        approver: Option<Arc<Approver>>,
+        on_event: Option<Arc<OnEvent>>,
+    ) -> Result<Run<'_>, String> {
+        let state = State::replay(journal.records())?;
+        let is_new = journal.records().is_empty();
+        let mut run = Run {
+            agent: self,
+            journal: journal,
+            state: state,
+            seconds: limits.seconds,
+            approver: self.approver.clone().or(approver),
+            on_event: self.on_event.clone().or(on_event),
+        };
+        if is_new {
+            run.record(
+                "start",
+                Json::object(vec![
+                    ("agent", Json::str(&self.name)),
+                    ("model", Json::Str(self.model.name())),
+                    ("limits", amount_to_json(limits.amount())),
+                ]),
+                false,
+            )?;
+        } else if run.state.agent != self.name {
+            return Err(format!("the journal is of the agent `{}`, not `{}`", run.state.agent, self.name));
+        }
+        run.recover()?;
+        Ok(run)
+    }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.tools.iter().all(|tool| tool.is_repeatable)
+    }
+
+    /// A model without a price, here or in a sub-agent. No limit on cost can hold for it.
+    fn unpriced(&self) -> Option<String> {
+        if self.model.price().is_none() {
+            return Some(self.model.name());
+        }
+        self.unpriced_below()
+    }
+
+    fn unpriced_below(&self) -> Option<String> {
+        for tool in self.tools.iter() {
+            if let Work::Agent(agent, _) = &tool.work {
+                if let Some(name) = agent.unpriced() {
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+
+    fn tool(&self, name: &str) -> Option<&Tool> {
+        self.tools.iter().find(|tool| tool.spec.name.as_str() == name)
+    }
+
+    fn clip(&self, text: String) -> String {
+        if text.len() <= self.max_output {
+            return text;
+        }
+        let mut end = self.max_output;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}\n[cut off here: the whole result has {} bytes]", &text[..end], text.len())
+    }
+
+    /// Runs a call that has begun. Gives its result, all that it used, and a sub-agent's journal.
+    fn work(&self, call: &Call, held: Amount, parent: &Run<'_>) -> Done {
+        let once = Amount { turns: 0, calls: 1, tokens: 0, cost: 0 };
+        let failed = |why: String| Done { result: Err(why), used: once, journal: Json::Null };
+        let input = match &call.input {
+            Ok(input) => input,
+            Err(_) => return failed("the input isn't JSON".to_string()),
+        };
+        match self.tool(&call.tool).map(|tool| &tool.work) {
+            Some(Work::Function(function)) => Done { result: function(input), used: once, journal: Json::Null },
+            Some(Work::Agent(agent, share)) => {
+                // It keeps its own limits, those of its share, and what its caller still had.
+                let own = &agent.limits;
+                let caller = if held.cost == 0 { share.cost } else { Some(held.cost) };
+                let limits = Limits {
+                    turns: held.turns.min(own.turns),
+                    tool_calls: (held.calls - 1).min(own.tool_calls),
+                    tokens: held.tokens.min(own.tokens),
+                    cost: match (caller, own.cost) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    },
+                    seconds: share.seconds.min(own.seconds),
+                };
+                let journal = parent.journal.beside(&format!("{}-{}", call.key, call.starts));
+                let made = journal.and_then(|journal| {
+                    agent.start_within(journal, limits, parent.approver.clone(), parent.on_event.clone())
+                });
+                let mut run = match made {
+                    Ok(run) => run,
+                    Err(why) => return failed(why),
+                };
+                let result = match run.say(input.text("task")) {
+                    Ok(outcome) => match outcome.status {
+                        Status::Done => Ok(outcome.text),
+                        Status::Paused(_) => Err(format!(
+                            "{} stopped, since a call needs approval and nobody is there to give it. So far: {}",
+                            agent.name, outcome.text
+                        )),
+                        Status::Stopped(why) => {
+                            Err(format!("{} stopped: {}. So far: {}", agent.name, why, outcome.text))
+                        }
+                    },
+                    Err(why) => Err(why),
+                };
+                let mut used = run.state.used();
+                used.calls = used.calls.saturating_add(1);
+                let journal = Json::object(vec![
+                    ("path", Json::str(run.journal.path())),
+                    ("head", Json::Str(run.journal.head())),
+                ]);
+                Done { result: result, used: used, journal: journal }
+            }
+            _ => failed("the tool is gone".to_string()),
+        }
+    }
+}
+
+struct Done {
+    result: Result<String, String>,
+    used: Amount,
+    journal: Json,
+}
+
+impl Builder {
+    pub fn name(mut self, name: &str) -> Builder {
+        self.agent.name = name.to_string();
+        self
+    }
+
+    pub fn instructions(mut self, text: &str) -> Builder {
+        self.agent.instructions = text.to_string();
+        self
+    }
+
+    pub fn tool(mut self, tool: Tool) -> Builder {
+        self.agent.tools.push(tool);
+        self
+    }
+
+    pub fn tools(mut self, tools: Vec<Tool>) -> Builder {
+        self.agent.tools.extend(tools);
+        self
+    }
+
+    pub fn policy(mut self, policy: Policy) -> Builder {
+        self.agent.policy = policy;
+        self
+    }
+
+    pub fn limits(mut self, limits: Limits) -> Builder {
+        self.agent.limits = limits;
+        self
+    }
+
+    /// The longest answer to one request. The run's limits can make it shorter.
+    pub fn max_tokens(mut self, tokens: u64) -> Builder {
+        self.agent.max_tokens = tokens;
+        self
+    }
+
+    /// How many bytes of a tool's result the model sees.
+    pub fn max_tool_output(mut self, bytes: usize) -> Builder {
+        self.agent.max_output = bytes;
+        self
+    }
+
+    /// How often a request that failed for a passing reason goes out again.
+    pub fn retries(mut self, count: u32) -> Builder {
+        self.agent.retries = count;
+        self
+    }
+
+    /// Makes the last answer JSON that fits this schema.
+    pub fn output(mut self, schema: Json) -> Builder {
+        self.agent.output = Some(schema);
+        self
+    }
+
+    /// Calls this with the agent's name at each event. It may come from several threads at once.
+    pub fn on_event<F: Fn(&str, &Event<'_>) + Send + Sync + 'static>(mut self, function: F) -> Builder {
+        self.agent.on_event = Some(Arc::new(function));
+        self
+    }
+
+    /// Asks a person right away. Without this, a run pauses where it needs one.
+    pub fn approver<F: Fn(&Call) -> Answer + Send + Sync + 'static>(mut self, function: F) -> Builder {
+        self.agent.approver = Some(Arc::new(function));
+        self
+    }
+
+    pub fn build(self) -> Result<Arc<Agent>, String> {
+        let mut agent = self.agent;
+        for (i, tool) in agent.tools.iter().enumerate() {
+            let name = tool.spec.name.as_str();
+            let is_plain = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+            if name.is_empty() || name.len() > 64 || !is_plain {
+                return Err(format!("the tool's name `{}` needs 1 to 64 letters, digits, `_` or `-`", name));
+            }
+            if matches!(tool.work, Work::Missing) {
+                return Err(format!("the tool `{}` has no `runs`", name));
+            }
+            if agent.tools[..i].iter().any(|other| other.spec.name.as_str() == name) {
+                return Err(format!("two tools are named `{}`", name));
+            }
+        }
+        let mut unpriced = if agent.limits.cost.is_some() { agent.unpriced() } else { None };
+        for tool in agent.tools.iter() {
+            if let (None, Work::Agent(helper, share)) = (&unpriced, &tool.work) {
+                if share.cost.is_some() {
+                    unpriced = helper.unpriced();
+                }
+            }
+        }
+        if let Some(name) = unpriced {
+            return Err(format!("a limit on cost needs the price of {}: set it on the model", name));
+        }
+        agent.specs = agent.tools.iter().map(|tool| tool.spec.clone()).collect();
+        Ok(Arc::new(agent))
+    }
+}
+
+/// A run in progress, with its journal.
+pub struct Run<'a> {
+    agent: &'a Agent,
+    journal: Journal,
+    state: State,
+    seconds: u64,
+    approver: Option<Arc<Approver>>,
+    on_event: Option<Arc<OnEvent>>,
+}
+
+/// The fewest tokens for an answer that make a request worth sending.
+const SMALLEST_ANSWER: u64 = 256;
+
+fn size_of(message: &Message) -> u64 {
+    let mut size: u64 = 16;
+    for block in message.blocks.iter() {
+        size += 32
+            + match block {
+                Block::Text(text) => text.len(),
+                Block::Call { id, name, input } => {
+                    id.len()
+                        + name.len()
+                        + match input {
+                            Ok(input) => input.to_string().len(),
+                            Err(raw) => raw.len(),
+                        }
+                }
+                Block::Answer { id, content, .. } => id.len() + content.len(),
+                Block::Opaque(json) => json.to_string().len(),
+            } as u64;
+    }
+    size
+}
+
+impl<'a> Run<'a> {
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub fn journal(&self) -> &Journal {
+        &self.journal
+    }
+
+    fn tell(&self, event: &Event<'_>) {
+        if let Some(on_event) = &self.on_event {
+            on_event(&self.agent.name, event);
+        }
+    }
+
+    /// A step takes effect here and in the journal, or not at all.
+    fn record(&mut self, kind: &str, data: Json, is_durable: bool) -> Result<(), String> {
+        self.state.apply(kind, &data)?;
+        self.journal.append(kind, data, is_durable)
+    }
+
+    /// Settles what a process that ended left open.
+    fn recover(&mut self) -> Result<(), String> {
+        if let Some(held) = self.state.pending_turn {
+            let why = "the process ended during the request";
+            self.record("fail", Json::object(vec![("why", Json::str(why)), ("used", amount_to_json(held))]), false)?;
+        }
+        for call in self.state.calls.clone().iter() {
+            if !matches!(call.stage, Stage::Started) {
+                continue;
+            }
+            self.record("lose", Json::object(vec![("call", Json::str(&call.key))]), true)?;
+            if call.is_repeatable {
+                self.record("repeat", Json::object(vec![("call", Json::str(&call.key))]), false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives the agent something to do, and works until it is done, paused or stopped.
+    pub fn say(&mut self, text: &str) -> Result<Outcome, String> {
+        self.record("user", Json::object(vec![("text", Json::str(text))]), false)?;
+        self.resume()
+    }
+
+    pub fn approve(&mut self, call: &str, by: &str) -> Result<(), String> {
+        self.record("approve", Json::object(vec![("call", Json::str(call)), ("by", Json::str(by))]), true)
+    }
+
+    pub fn reject(&mut self, call: &str, by: &str, because: &str) -> Result<(), String> {
+        let because = if because.is_empty() { "A person said no." } else { because };
+        self.record(
+            "reject",
+            Json::object(vec![("call", Json::str(call)), ("by", Json::str(by)), ("because", Json::str(because))]),
+            true,
+        )
+    }
+
+    /// Goes on from where the journal ends.
+    pub fn resume(&mut self) -> Result<Outcome, String> {
+        let begun = Instant::now();
+        let mut failures = 0;
+        loop {
+            if begun.elapsed().as_secs() >= self.seconds {
+                return self.outcome(Status::Stopped("the time is up".to_string()));
+            }
+            if !self.state.calls.is_empty() {
+                let waiting = self.calls()?;
+                if !waiting.is_empty() {
+                    return self.outcome(Status::Paused(waiting));
+                }
+                continue;
+            }
+            if !self.state.wants_model {
+                let status = match &self.state.stop {
+                    Stop::End | Stop::Tools | Stop::Pause => Status::Done,
+                    Stop::Length => Status::Stopped("the answer was cut off at its longest length".to_string()),
+                    Stop::Refusal => Status::Stopped("the model declined".to_string()),
+                    Stop::Other(why) => Status::Stopped(format!("the model stopped: {}", why)),
+                };
+                return self.outcome(status);
+            }
+            match self.turn()? {
+                Turn::Replied => failures = 0,
+                Turn::NoRoom(what) => {
+                    return self
+                        .outcome(Status::Stopped(format!("the limit on {} leaves no room for another turn", what)));
+                }
+                Turn::Failed(error) => {
+                    failures += 1;
+                    if !error.is_temporary || failures > self.agent.retries {
+                        return self.outcome(Status::Stopped(error.message));
+                    }
+                    let seconds = match error.wait_seconds {
+                        Some(seconds) => seconds.min(120),
+                        None => 1u64 << (failures - 1).min(5),
+                    };
+                    self.tell(&Event::Retrying { why: &error.message, seconds: seconds });
+                    std::thread::sleep(Duration::from_secs(seconds));
+                }
+            }
+        }
+    }
+
+    fn outcome(&mut self, status: Status) -> Result<Outcome, String> {
+        let text = self.state.text();
+        let mut status = status;
+        let mut json = None;
+        if let (Status::Done, Some(schema)) = (&status, &self.agent.output) {
+            match Json::parse(&text) {
+                Ok(value) => match crate::schema::check(schema, &value) {
+                    Ok(()) => json = Some(value),
+                    Err(why) => status = Status::Stopped(format!("the answer doesn't fit its schema: {}", why)),
+                },
+                Err(why) => status = Status::Stopped(format!("the answer isn't JSON: {}", why)),
+            }
+        }
+        let word = match &status {
+            Status::Done => "done".to_string(),
+            Status::Paused(_) => "paused".to_string(),
+            Status::Stopped(why) => format!("stopped: {}", why),
+        };
+        self.record("end", Json::object(vec![("status", Json::Str(word))]), true)?;
+        Ok(Outcome { status: status, text: text, json: json, used: self.state.used() })
+    }
+
+    /// A guess at the tokens that the next request reads, which errs on the high side.
+    fn context_size(&self) -> u64 {
+        let mut size = 0;
+        if self.state.known_messages == 0 {
+            size += 1000 + self.agent.instructions.len() as u64;
+            for spec in self.agent.specs.iter() {
+                size += (spec.name.len() + spec.description.len() + spec.schema.to_string().len()) as u64;
+            }
+        }
+        for message in self.state.messages[self.state.known_messages..].iter() {
+            size += size_of(message);
+        }
+        self.state.known_tokens + size.div_ceil(2)
+    }
+
+    fn turn(&mut self) -> Result<Turn, String> {
+        let agent = self.agent;
+        let left = self.state.ledger.left();
+        if left.turns == 0 {
+            return Ok(Turn::NoRoom("turns"));
+        }
+        let context = self.context_size();
+        let mut longest = agent.max_tokens.min(left.tokens.saturating_sub(context));
+        if longest < SMALLEST_ANSWER.min(agent.max_tokens) {
+            return Ok(Turn::NoRoom("tokens"));
+        }
+        let price = agent.model.price();
+        let mut cost = 0;
+        if let Some(price) = price {
+            let dearest = Price { input: price.input.max(price.cache_write), ..price };
+            let reading = dearest.of(&Usage { input: context, ..Usage::default() });
+            let affordable = (left.cost.saturating_sub(reading) as u128 * 1_000_000) / (price.output.max(1) as u128);
+            longest = longest.min(affordable.min(u64::MAX as u128) as u64);
+            if longest < SMALLEST_ANSWER.min(agent.max_tokens) {
+                return Ok(Turn::NoRoom("cost"));
+            }
+            cost = dearest.of(&Usage { input: context, output: longest, ..Usage::default() });
+        }
+        let held = Amount { turns: 1, calls: 0, tokens: context + longest, cost: cost };
+        self.record("turn", Json::object(vec![("held", amount_to_json(held))]), false)?;
+
+        let request = Request {
+            system: &agent.instructions,
+            messages: &self.state.messages,
+            tools: &agent.specs,
+            max_tokens: longest,
+            output: agent.output.as_ref(),
+        };
+        let reply = agent.model.send(&request, &mut |text| self.tell(&Event::Text(text)));
+        match reply {
+            Ok(reply) => {
+                self.take_reply(reply, price)?;
+                Ok(Turn::Replied)
+            }
+            Err(error) => {
+                let nothing = Amount { turns: 0, calls: 0, tokens: 0, cost: 0 };
+                let used = if error.may_cost { held } else { nothing };
+                let data = vec![("why", Json::str(&error.message)), ("used", amount_to_json(used))];
+                self.record("fail", Json::object(data), false)?;
+                Ok(Turn::Failed(error))
+            }
+        }
+    }
+
+    fn take_reply(&mut self, reply: Reply, price: Option<Price>) -> Result<(), String> {
+        let cost = match price {
+            Some(price) => price.of(&reply.usage),
+            None => 0,
+        };
+        let used = Amount { turns: 1, calls: 0, tokens: reply.usage.total(), cost: cost };
+        // The provider couldn't make the answer fit its schema, and the same request may work.
+        let is_again = reply.stop == Stop::Other("schema_enforcement_failed".to_string());
+        self.record(
+            "reply",
+            Json::object(vec![
+                ("stop", Json::Str(stop_to_text(&reply.stop))),
+                ("blocks", blocks_to_json(&reply.blocks)),
+                ("used", amount_to_json(used)),
+                ("context", Json::from_u64(reply.usage.total())),
+                ("again", Json::Bool(is_again)),
+            ]),
+            false,
+        )?;
+        self.tell(&Event::Replied { usage: reply.usage, cost: cost });
+        Ok(())
+    }
+
+    /// Why a call can't run, whatever the policy says.
+    fn flaw(&self, call: &Call) -> Option<String> {
+        let tool = match self.agent.tool(&call.tool) {
+            Some(tool) => tool,
+            None => return Some(format!("There is no tool `{}`.", call.tool)),
+        };
+        match &call.input {
+            Err(raw) => Some(format!("The input isn't valid JSON: {}", raw)),
+            Ok(input) => match crate::schema::check(&tool.spec.schema, input) {
+                Ok(()) => None,
+                Err(why) => Some(format!("The input doesn't fit the tool's schema. {}", why)),
+            },
+        }
+    }
+
+    fn decide(&mut self, call: &Call, is_recheck: bool) -> Result<(), String> {
+        let (verdict, because) = match self.flaw(call) {
+            Some(flaw) => ("deny", flaw),
+            None => {
+                // Calls of this turn count too, as soon as they may run.
+                let mut started = self.state.times_started(&call.tool) - call.starts;
+                for other in self.state.calls.iter() {
+                    let is_ahead = matches!(other.stage, Stage::Cleared | Stage::Waiting);
+                    if is_ahead && other.tool == call.tool && other.key != call.key && !is_recheck {
+                        started += 1;
+                    }
+                }
+                let effect = self.agent.tool(&call.tool).map(|tool| tool.effect).unwrap_or(Effect::Destructive);
+                let nothing = Json::Null;
+                let decision =
+                    self.agent.policy.decide(&call.tool, effect, call.input.as_ref().unwrap_or(&nothing), started);
+                (decision.verdict, decision.because)
+            }
+        };
+        if is_recheck && (verdict == "allow" || (verdict == "ask" && call.is_approved)) {
+            return Ok(());
+        }
+        self.record(
+            "rule",
+            Json::object(vec![
+                ("call", Json::str(&call.key)),
+                ("verdict", Json::str(verdict)),
+                ("because", Json::str(&because)),
+            ]),
+            false,
+        )?;
+        self.tell(&Event::Decided { call: &call.key, tool: &call.tool, verdict: verdict, because: &because });
+        Ok(())
+    }
+
+    /// Takes the turn's calls as far as they go, and gives those that wait for a person.
+    fn calls(&mut self) -> Result<Vec<Call>, String> {
+        for call in self.state.calls.clone().iter() {
+            match call.stage {
+                Stage::Proposed => self.decide(call, false)?,
+                // The policy may have become stricter since this was cleared, as by an update between two processes.
+                Stage::Cleared => self.decide(call, true)?,
+                _ => {}
+            }
+        }
+        if let Some(approver) = self.approver.clone() {
+            for call in self.state.waiting().iter() {
+                match approver(call) {
+                    Answer::Approve(by) => self.approve(&call.key, &by)?,
+                    Answer::Reject(by, because) => self.reject(&call.key, &by, &because)?,
+                    Answer::Later => {}
+                }
+            }
+        }
+        let ready: Vec<String> = self
+            .state
+            .calls
+            .iter()
+            .filter(|call| matches!(call.stage, Stage::Cleared))
+            .map(|call| call.key.clone())
+            .collect();
+        let mut at = 0;
+        while at < ready.len() {
+            // Neighbours that only read run together, and any other call runs alone, in the model's order.
+            let mut end = at + 1;
+            while end < ready.len() && end - at < 16 && self.only_reads(&ready[at]) && self.only_reads(&ready[end]) {
+                end += 1;
+            }
+            self.run_group(&ready[at..end])?;
+            at = end;
+        }
+        Ok(self.state.waiting())
+    }
+
+    fn call(&self, key: &str) -> Option<&Call> {
+        self.state.calls.iter().find(|call| call.key.as_str() == key)
+    }
+
+    fn only_reads(&self, key: &str) -> bool {
+        match self.call(key).and_then(|call| self.agent.tool(&call.tool)) {
+            Some(tool) => tool.effect == Effect::Read,
+            None => false,
+        }
+    }
+
+    /// What to hold for a call, or which limit has no room for it.
+    fn share(&self, call: &Call) -> Result<Amount, &'static str> {
+        let left = self.state.ledger.left();
+        if left.calls == 0 {
+            return Err("tool calls");
+        }
+        let mut held = Amount { turns: 0, calls: 1, tokens: 0, cost: 0 };
+        if let Some(Work::Agent(_, share)) = self.agent.tool(&call.tool).map(|tool| &tool.work) {
+            held.turns = share.turns.min(left.turns);
+            held.calls = share.tool_calls.min(left.calls - 1) + 1;
+            held.tokens = share.tokens.min(left.tokens);
+            if held.turns == 0 {
+                return Err("turns");
+            }
+            if held.tokens == 0 {
+                return Err("tokens");
+            }
+            if self.state.ledger.cost.limit != u64::MAX {
+                held.cost = share.cost.unwrap_or(u64::MAX).min(left.cost);
+                if held.cost == 0 {
+                    return Err("cost");
+                }
+            }
+        }
+        Ok(held)
+    }
+
+    fn run_group(&mut self, keys: &[String]) -> Result<(), String> {
+        let mut begun: Vec<(Call, Amount)> = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            let call = match self.call(key) {
+                Some(call) => call.clone(),
+                None => continue,
+            };
+            let held = match self.share(&call) {
+                Ok(held) => held,
+                Err(what) => {
+                    self.reject(key, "cabasa", &format!("The run's limit on {} is used up.", what))?;
+                    continue;
+                }
+            };
+            let is_repeatable = self.agent.tool(&call.tool).map(|tool| tool.is_repeatable).unwrap_or(false);
+            // The journal says that a call begins before it does. If it can't be repeated, that has to be on
+            // the disk, and the last of a group syncs those before it.
+            let is_durable =
+                !is_repeatable || (i + 1 == keys.len() && begun.iter().any(|(call, _)| !call.is_repeatable));
+            self.record(
+                "begin",
+                Json::object(vec![
+                    ("call", Json::str(key)),
+                    ("tool", Json::str(&call.tool)),
+                    ("is_repeatable", Json::Bool(is_repeatable)),
+                    ("held", amount_to_json(held)),
+                ]),
+                is_durable,
+            )?;
+            let call = match self.call(key) {
+                Some(call) => call.clone(),
+                None => continue,
+            };
+            if let Ok(input) = &call.input {
+                self.tell(&Event::Began { call: key, tool: &call.tool, input: input });
+            }
+            begun.push((call, held));
+        }
+
+        let agent = self.agent;
+        let parent: &Run<'_> = self;
+        let mut results: Vec<Done> = Vec::new();
+        if begun.len() == 1 {
+            results.push(agent.work(&begun[0].0, begun[0].1, parent));
+        } else {
+            std::thread::scope(|scope| {
+                let mut threads = Vec::new();
+                for (call, held) in begun.iter() {
+                    threads.push(scope.spawn(move || agent.work(call, *held, parent)));
+                }
+                for thread in threads {
+                    results.push(thread.join().unwrap());
+                }
+            });
+        }
+
+        for ((call, _), done) in begun.iter().zip(results) {
+            let (content, is_error) = match done.result {
+                Ok(content) => (content, false),
+                Err(why) => (why, true),
+            };
+            let content = agent.clip(content);
+            self.record(
+                "finish",
+                Json::object(vec![
+                    ("call", Json::str(&call.key)),
+                    ("content", Json::str(&content)),
+                    ("is_error", Json::Bool(is_error)),
+                    ("used", amount_to_json(done.used)),
+                    ("journal", done.journal),
+                ]),
+                !call.is_repeatable,
+            )?;
+            self.tell(&Event::Finished { call: &call.key, tool: &call.tool, content: &content, is_error: is_error });
+        }
+        Ok(())
+    }
+}
+
+enum Turn {
+    Replied,
+    NoRoom(&'static str),
+    Failed(ModelError),
+}

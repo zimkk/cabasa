@@ -1,0 +1,261 @@
+//! The command line: starts projects, and shows, checks and answers runs.
+
+use std::process::ExitCode;
+
+use cabasa::json::Json;
+use cabasa::{Journal, Stage, review};
+
+const HELP: &str = "\
+cabasa: agents whose limits and approvals hold
+
+  cabasa new <folder>                   Start a project
+  cabasa show <journal>                 Show a run, step by step
+  cabasa verify <journal>               Check a run's hashes, and each step against the rules
+  cabasa waiting <journal>              List the calls that wait for a person
+  cabasa approve <journal> <call>       Let a call run when the agent resumes
+  cabasa reject <journal> <call> [why]  Refuse a call, and tell the model why
+
+A journal with a key takes it from CABASA_JOURNAL_KEY. Answers carry the name in CABASA_USER, or else USER.
+";
+
+const MAIN: &str = r#"use cabasa::{Agent, Anthropic, Limits, Tool};
+
+fn main() -> Result<(), String> {
+    let model = Anthropic::from_env("claude-opus-5-6")?;
+
+    let add = Tool::read("add", "Adds two whole numbers.")
+        .integer("a", "The first number")
+        .integer("b", "The second number")
+        .runs(|input| {
+            let (a, b) = (input.get("a").and_then(|n| n.as_i64()), input.get("b").and_then(|n| n.as_i64()));
+            match (a, b) {
+                (Some(a), Some(b)) => a.checked_add(b).map(|sum| sum.to_string()).ok_or("too large".to_string()),
+                _ => Err("a and b must be whole numbers".to_string()),
+            }
+        });
+
+    let agent = Agent::new(model)
+        .instructions("You help with sums. Use the tool for each one.")
+        .tool(add)
+        .limits(Limits::new().turns(10).dollars(0.50))
+        .build()?;
+
+    let outcome = agent.run("What is 1234567 + 7654321?")?;
+    println!("{}", outcome.text);
+    Ok(())
+}
+"#;
+
+fn key() -> String {
+    std::env::var("CABASA_JOURNAL_KEY").unwrap_or(String::new())
+}
+
+fn user() -> String {
+    match std::env::var("CABASA_USER") {
+        Ok(name) => name,
+        Err(_) => std::env::var("USER").unwrap_or("someone".to_string()),
+    }
+}
+
+/// Text from a model or a tool, made safe for a terminal and cut to one line.
+fn line(text: &str, longest: usize) -> String {
+    let mut out = String::new();
+    for (i, c) in text.chars().enumerate() {
+        if i == longest {
+            out.push_str("...");
+            break;
+        }
+        // Control characters could move the cursor and hide what an approver has to see. So could marks that
+        // turn the direction of the text.
+        let is_unsafe =
+            c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if c == '\n' {
+            out.push(' ');
+        } else if is_unsafe {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn clock(time: u64) -> String {
+    format!("{:02}:{:02}:{:02}", time / 3600 % 24, time / 60 % 60, time % 60)
+}
+
+fn dollars(cost: u64) -> String {
+    format!("${}.{:04}", cost / 1_000_000, cost % 1_000_000 / 100)
+}
+
+fn new(folder: &str) -> Result<(), String> {
+    let name = match folder.trim_end_matches('/').rsplit('/').next() {
+        Some(name) if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => {
+            name
+        }
+        _ => return Err("the folder's name needs letters, digits, `-` or `_` only".to_string()),
+    };
+    let fail = |error: std::io::Error| format!("{}: {}", folder, error);
+    std::fs::create_dir(folder).map_err(fail)?;
+    std::fs::create_dir(format!("{}/src", folder)).map_err(fail)?;
+    let manifest = format!(
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ncabasa = {{ path = \"{}\" }}\n",
+        name,
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::write(format!("{}/Cargo.toml", folder), manifest).map_err(fail)?;
+    std::fs::write(format!("{}/src/main.rs", folder), MAIN).map_err(fail)?;
+    std::fs::write(format!("{}/.gitignore", folder), "/target\n*.jsonl\n").map_err(fail)?;
+    println!("Made {}. Next:\n\n  cd {}\n  export ANTHROPIC_API_KEY=...\n  cargo run", folder, folder);
+    Ok(())
+}
+
+fn describe(kind: &str, data: &Json) -> String {
+    let call = data.text("call");
+    match kind {
+        "start" => format!("{} on {}", data.text("agent"), data.text("model")),
+        "user" => line(data.text("text"), 160),
+        "reply" => {
+            let used = data.get("used").cloned().unwrap_or(Json::Null);
+            let mut out = format!("{} tokens, {}", used.count("tokens"), dollars(used.count("cost")));
+            for block in data.get("blocks").and_then(|blocks| blocks.as_array()).unwrap_or(&Vec::new()).iter() {
+                let text = if block.text("text").is_empty() {
+                    block.at("opaque.text").and_then(|t| t.as_str())
+                } else {
+                    block.get("text").and_then(|t| t.as_str())
+                };
+                if let Some(text) = text {
+                    out.push_str(&format!("\n             {}", line(text, 160)));
+                }
+                if !block.text("tool").is_empty() {
+                    let input = match block.get("input") {
+                        Some(input) => input.to_string(),
+                        None => block.text("raw").to_string(),
+                    };
+                    out.push_str(&format!("\n             {} {}", line(block.text("tool"), 64), line(&input, 160)));
+                }
+            }
+            out
+        }
+        "fail" => line(data.text("why"), 160),
+        "rule" => format!("{} {}: {}", call, data.text("verdict"), line(data.text("because"), 160)),
+        "approve" => format!("{} by {}", call, line(data.text("by"), 64)),
+        "reject" => format!("{} by {}: {}", call, line(data.text("by"), 64), line(data.text("because"), 160)),
+        "begin" => format!("{} {}", call, line(data.text("tool"), 64)),
+        "finish" => {
+            let word = if data.get("is_error") == Some(&Json::Bool(true)) { " failed" } else { "" };
+            format!("{}{}: {}", call, word, line(data.text("content"), 160))
+        }
+        "end" => data.text("status").to_string(),
+        _ => call.to_string(),
+    }
+}
+
+fn show(path: &str) -> Result<(), String> {
+    for record in Journal::read(path, &key())?.iter() {
+        if record.kind.as_str() != "turn" {
+            println!(
+                "{} {:>3} {:<7} {}",
+                clock(record.time),
+                record.number,
+                record.kind,
+                describe(&record.kind, &record.data)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify(path: &str) -> Result<(), String> {
+    let records = Journal::read(path, &key())?;
+    let state = cabasa::state::State::replay(&records)?;
+    let used = state.used();
+    println!("{} records. Every hash fits, and every step was allowed.", records.len());
+    println!("Used {} turns, {} calls, {} tokens and {}.", used.turns, used.calls, used.tokens, dollars(used.cost));
+    // Whoever cuts records off the end leaves a journal that is still right, so the last hash has to be
+    // compared with a copy kept elsewhere.
+    println!("Last hash: {}", records.last().map(|record| record.hash.as_str()).unwrap_or("none"));
+    let mut folder = "";
+    if let Some(at) = path.rfind('/') {
+        folder = &path[..at + 1];
+    }
+    for record in records.iter() {
+        let child = record.data.at("journal.path").and_then(|path| path.as_str()).unwrap_or("");
+        if child.is_empty() {
+            continue;
+        }
+        let child = format!("{}{}", folder, child.rsplit('/').next().unwrap_or(""));
+        let head = record.data.at("journal.head").and_then(|head| head.as_str()).unwrap_or("");
+        println!("\nSub-agent of call {}: {}", record.data.text("call"), child);
+        match Journal::read(&child, &key())?.last() {
+            Some(last) if last.hash.as_str() == head => verify(&child)?,
+            _ => return Err(format!("{} isn't the one that this run recorded", child)),
+        }
+    }
+    Ok(())
+}
+
+fn waiting(path: &str) -> Result<(), String> {
+    let calls = review::waiting(path, &key())?;
+    if calls.is_empty() {
+        println!("Nothing waits.");
+    }
+    for call in calls.iter() {
+        let input = match &call.input {
+            Ok(input) => input.to_string(),
+            Err(raw) => raw.clone(),
+        };
+        // The whole input, since someone decides on it.
+        println!(
+            "{}  {}\n     input: {}\n     why:   {}",
+            call.key,
+            call.tool,
+            line(&input, usize::MAX),
+            line(&call.because, usize::MAX)
+        );
+        if matches!(call.stage, Stage::Unknown | Stage::Started) {
+            println!("     It was started before. Approving it runs it again.");
+        }
+    }
+    Ok(())
+}
+
+fn run(args: &[&str]) -> Result<(), String> {
+    match args {
+        ["new", folder] => new(folder),
+        ["show", path] => show(path),
+        ["verify", path] => verify(path),
+        ["waiting", path] => waiting(path),
+        ["approve", path, call] => {
+            review::approve(path, &key(), call, &user())?;
+            println!("Approved {}. It runs when the agent resumes.", call);
+            Ok(())
+        }
+        ["reject", path, call, why @ ..] => {
+            review::reject(path, &key(), call, &user(), &why.join(" "))?;
+            println!("Rejected {}. The model hears of it when the agent resumes.", call);
+            Ok(())
+        }
+        [] | ["help"] | ["--help"] | ["-h"] => {
+            print!("{}", HELP);
+            Ok(())
+        }
+        ["version"] | ["--version"] => {
+            println!("cabasa {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => Err(format!("unknown command\n\n{}", HELP)),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(|arg| arg.as_str()).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("cabasa: {}", why);
+            ExitCode::FAILURE
+        }
+    }
+}

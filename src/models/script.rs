@@ -1,0 +1,89 @@
+//! A model that follows a script, to test an agent with no network and no cost.
+
+use std::sync::Mutex;
+
+use crate::json::Json;
+use crate::model::{Block, Message, Model, ModelError, Price, Reply, Request, Stop, Usage};
+
+/// Gives its replies in order. It keeps the messages of each request, for a test to look at.
+pub struct Script {
+    replies: Mutex<Vec<Result<Reply, ModelError>>>,
+    seen: Mutex<Vec<Vec<Message>>>,
+    price: Option<Price>,
+}
+
+impl Script {
+    pub fn new() -> Script {
+        Script { replies: Mutex::new(Vec::new()), seen: Mutex::new(Vec::new()), price: None }
+    }
+
+    pub fn price(mut self, price: Price) -> Script {
+        self.price = Some(price);
+        self
+    }
+
+    pub fn then(self, reply: Result<Reply, ModelError>) -> Script {
+        self.replies.lock().unwrap().push(reply);
+        self
+    }
+
+    /// Answers with text, and ends its turn.
+    pub fn says(self, text: &str) -> Script {
+        self.then(Ok(Reply {
+            blocks: vec![Block::Text(text.to_string())],
+            stop: Stop::End,
+            usage: Usage { input: 100, output: 20, cache_read: 0, cache_write: 0 },
+        }))
+    }
+
+    /// Asks for tools, each by its call's id, its name and its input as JSON.
+    pub fn calls(self, calls: &[(&str, &str, &str)]) -> Script {
+        let mut blocks = Vec::new();
+        for (id, name, input) in calls.iter() {
+            let input = Json::parse(input).map_err(|_| input.to_string());
+            blocks.push(Block::Call { id: id.to_string(), name: name.to_string(), input: input });
+        }
+        self.then(Ok(Reply {
+            blocks: blocks,
+            stop: Stop::Tools,
+            usage: Usage { input: 100, output: 20, cache_read: 0, cache_write: 0 },
+        }))
+    }
+
+    /// The messages of each request so far.
+    pub fn seen(&self) -> Vec<Vec<Message>> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Model for Script {
+    fn name(&self) -> String {
+        "script".to_string()
+    }
+
+    fn price(&self) -> Option<Price> {
+        self.price
+    }
+
+    fn send(&self, request: &Request<'_>, on_text: &mut dyn FnMut(&str)) -> Result<Reply, ModelError> {
+        self.seen.lock().unwrap().push(request.messages.to_vec());
+        let mut replies = self.replies.lock().unwrap();
+        if replies.is_empty() {
+            return Err(ModelError {
+                message: "the script is over".to_string(),
+                is_temporary: false,
+                wait_seconds: None,
+                may_cost: false,
+            });
+        }
+        let reply = replies.remove(0);
+        if let Ok(reply) = &reply {
+            for block in reply.blocks.iter() {
+                if let Block::Text(text) = block {
+                    on_text(text);
+                }
+            }
+        }
+        reply
+    }
+}

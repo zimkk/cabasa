@@ -1,0 +1,385 @@
+//! Claude, through Anthropic's Messages API.
+
+use super::{LIMIT, failed, refused, strange};
+use crate::http::{Client, Url};
+use crate::json::Json;
+use crate::model::{Block, Model, ModelError, Price, Reply, Request, Role, Stop, Usage};
+
+pub struct Anthropic {
+    client: Client,
+    url: String,
+    key: String,
+    model: String,
+    effort: String,
+    price: Option<Price>,
+    has_fallbacks: bool,
+}
+
+fn known_price(model: &str) -> Option<Price> {
+    // Dollars per million tokens, from Anthropic's price list in December 2026. A cache write costs 1.25
+    // times the input. Haiku's are those for prompts over 100,000 tokens, so its cost is never too low.
+    let (input, output, cache_read) = match model {
+        "claude-fable-5-2" => (8_000_000, 40_000_000, 200_000),
+        "claude-opus-5-6" | "claude-opus-5-5" => (4_000_000, 20_000_000, 200_000),
+        "claude-sonnet-5-6" | "claude-sonnet-5-5" => (2_000_000, 10_000_000, 100_000),
+        "claude-haiku-5-5" => (500_000, 2_500_000, 500_000),
+        _ => return None,
+    };
+    Some(Price { input: input, output: output, cache_read: cache_read, cache_write: input / 4 * 5 })
+}
+
+impl Anthropic {
+    pub fn new(model: &str, key: &str) -> Anthropic {
+        Anthropic {
+            client: Client::new(),
+            url: "https://api.anthropic.com".to_string(),
+            key: key.to_string(),
+            model: model.to_string(),
+            effort: String::new(),
+            price: known_price(model),
+            has_fallbacks: true,
+        }
+    }
+
+    /// Takes the key from `ANTHROPIC_API_KEY`, and another server from `ANTHROPIC_BASE_URL`.
+    pub fn from_env(model: &str) -> Result<Anthropic, String> {
+        let key = std::env::var("ANTHROPIC_API_KEY").map_err(|_| "ANTHROPIC_API_KEY isn't set".to_string())?;
+        let mut made = Anthropic::new(model, &key);
+        if let Ok(url) = std::env::var("ANTHROPIC_BASE_URL") {
+            made = made.url(&url);
+        }
+        Ok(made)
+    }
+
+    /// A gateway to send requests to. It gets the key.
+    pub fn url(mut self, url: &str) -> Anthropic {
+        self.url = url.trim_end_matches('/').to_string();
+        self
+    }
+
+    pub fn client(mut self, client: Client) -> Anthropic {
+        self.client = client;
+        self
+    }
+
+    /// `low`, `medium`, `high`, `xhigh` or `max`. Unless this is set, the model's own default holds.
+    pub fn effort(mut self, effort: &str) -> Anthropic {
+        self.effort = effort.to_string();
+        self
+    }
+
+    pub fn price(mut self, price: Price) -> Anthropic {
+        self.price = Some(price);
+        self
+    }
+
+    /// Whether another Claude model may answer where this one declines. It is on by default, and uses a
+    /// beta feature that some gateways lack.
+    pub fn fallbacks(mut self, is_on: bool) -> Anthropic {
+        self.has_fallbacks = is_on;
+        self
+    }
+
+    fn body(&self, request: &Request<'_>) -> String {
+        let mut out = String::with_capacity(4096);
+        out.push_str("{\"model\":");
+        crate::json::write_str(&self.model, &mut out);
+        out.push_str(&format!(",\"max_tokens\":{},\"stream\":true", request.max_tokens));
+        out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}");
+        if self.has_fallbacks {
+            out.push_str(",\"fallbacks\":\"default\"");
+        }
+        let mut output = Vec::new();
+        if !self.effort.is_empty() {
+            output.push(("effort", Json::str(&self.effort)));
+        }
+        if let Some(schema) = request.output {
+            output.push(("format", Json::object(vec![("type", Json::str("json_schema")), ("schema", schema.clone())])));
+        }
+        if !output.is_empty() {
+            out.push_str(",\"output_config\":");
+            Json::object(output).write(&mut out);
+        }
+        if !request.system.is_empty() {
+            out.push_str(",\"system\":");
+            crate::json::write_str(request.system, &mut out);
+        }
+        if !request.tools.is_empty() {
+            out.push_str(",\"tools\":[");
+            for (i, tool) in request.tools.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"name\":");
+                crate::json::write_str(&tool.name, &mut out);
+                out.push_str(",\"description\":");
+                crate::json::write_str(&tool.description, &mut out);
+                out.push_str(",\"eager_input_streaming\":true,\"input_schema\":");
+                tool.schema.write(&mut out);
+                out.push('}');
+            }
+            out.push(']');
+        }
+        out.push_str(",\"messages\":[");
+        for (i, message) in request.messages.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(match message.role {
+                Role::User => "{\"role\":\"user\",\"content\":[",
+                Role::Assistant => "{\"role\":\"assistant\",\"content\":[",
+            });
+            for (j, block) in message.blocks.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                write_block(block, &mut out);
+            }
+            out.push_str("]}");
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+fn write_block(block: &Block, out: &mut String) {
+    match block {
+        Block::Text(text) => {
+            out.push_str("{\"type\":\"text\",\"text\":");
+            crate::json::write_str(text, out);
+            out.push('}');
+        }
+        Block::Call { id, name, input } => {
+            out.push_str("{\"type\":\"tool_use\",\"id\":");
+            crate::json::write_str(id, out);
+            out.push_str(",\"name\":");
+            crate::json::write_str(name, out);
+            out.push_str(",\"input\":");
+            match input {
+                Ok(input) => input.write(out),
+                Err(raw) => Json::object(vec![("INVALID_JSON", Json::str(raw))]).write(out),
+            }
+            out.push('}');
+        }
+        Block::Answer { id, content, is_error } => {
+            out.push_str("{\"type\":\"tool_result\",\"tool_use_id\":");
+            crate::json::write_str(id, out);
+            out.push_str(",\"content\":");
+            crate::json::write_str(content, out);
+            out.push_str(if *is_error { ",\"is_error\":true}" } else { "}" });
+        }
+        Block::Opaque(json) => json.write(out),
+    }
+}
+
+/// A block of the answer while it comes in.
+struct Partial {
+    index: u64,
+    start: Json,
+    /// The deltas of its main field: `text`, `thinking` or the tool's input.
+    text: String,
+    signature: String,
+}
+
+impl Partial {
+    fn finish(self) -> Block {
+        match self.start.text("type") {
+            "text" if !matches!(self.start.get("citations"), Some(Json::Array(_))) => Block::Text(self.text),
+            "tool_use" => {
+                let input = if self.text.trim().is_empty() {
+                    Ok(self.start.get("input").cloned().unwrap_or(Json::Object(Vec::new())))
+                } else {
+                    Json::parse(&self.text).map_err(|_| self.text.clone())
+                };
+                Block::Call {
+                    id: self.start.text("id").to_string(),
+                    name: self.start.text("name").to_string(),
+                    input: input,
+                }
+            }
+            kind => {
+                let field = if kind == "thinking" { "thinking" } else { "text" };
+                let mut json = self.start.clone();
+                if json.get(field).is_some() {
+                    json.set(field, Json::Str(self.text));
+                }
+                if !self.signature.is_empty() {
+                    json.set("signature", Json::Str(self.signature));
+                }
+                Block::Opaque(json)
+            }
+        }
+    }
+}
+
+struct Reading {
+    open: Vec<Partial>,
+    done: Vec<Block>,
+    stop: Option<Stop>,
+    usage: Usage,
+    is_complete: bool,
+    error: Option<ModelError>,
+}
+
+impl Reading {
+    fn count(&mut self, usage: &Json) {
+        // Each report has totals so far, and may leave out a field.
+        for (name, slot) in [
+            ("input_tokens", &mut self.usage.input),
+            ("output_tokens", &mut self.usage.output),
+            ("cache_read_input_tokens", &mut self.usage.cache_read),
+            ("cache_creation_input_tokens", &mut self.usage.cache_write),
+        ] {
+            if let Some(value) = usage.get(name).and_then(|value| value.as_u64()) {
+                *slot = value;
+            }
+        }
+    }
+
+    /// Takes one event, and says whether more are wanted.
+    fn event(&mut self, event: &Json, on_text: &mut dyn FnMut(&str)) -> bool {
+        match event.text("type") {
+            "message_start" => {
+                if let Some(usage) = event.at("message.usage") {
+                    self.count(usage);
+                }
+            }
+            "content_block_start" => {
+                let start = event.get("content_block").cloned().unwrap_or(Json::Null);
+                let text = if start.text("type") == "thinking" { start.text("thinking") } else { start.text("text") };
+                let text = text.to_string();
+                self.open.push(Partial {
+                    index: event.count("index"),
+                    start: start,
+                    text: text,
+                    signature: String::new(),
+                });
+            }
+            "content_block_delta" => {
+                let index = event.count("index");
+                let delta = match event.get("delta") {
+                    Some(delta) => delta,
+                    None => return true,
+                };
+                for partial in self.open.iter_mut() {
+                    if partial.index != index {
+                        continue;
+                    }
+                    match delta.text("type") {
+                        "text_delta" => {
+                            partial.text.push_str(delta.text("text"));
+                            on_text(delta.text("text"));
+                        }
+                        "input_json_delta" => partial.text.push_str(delta.text("partial_json")),
+                        "thinking_delta" => partial.text.push_str(delta.text("thinking")),
+                        "signature_delta" => partial.signature.push_str(delta.text("signature")),
+                        "citations_delta" => {
+                            let mut all = match partial.start.get("citations") {
+                                Some(Json::Array(all)) => all.clone(),
+                                _ => Vec::new(),
+                            };
+                            all.push(delta.get("citation").cloned().unwrap_or(Json::Null));
+                            partial.start.set("citations", Json::Array(all));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "content_block_stop" => {
+                let index = event.count("index");
+                if let Some(at) = self.open.iter().position(|partial| partial.index == index) {
+                    let partial = self.open.remove(at);
+                    self.done.push(partial.finish());
+                }
+            }
+            "message_delta" => {
+                if let Some(usage) = event.get("usage") {
+                    self.count(usage);
+                }
+                if let Some(reason) = event.at("delta.stop_reason").and_then(|reason| reason.as_str()) {
+                    self.stop = Some(match reason {
+                        "end_turn" | "stop_sequence" => Stop::End,
+                        "tool_use" => Stop::Tools,
+                        "max_tokens" => Stop::Length,
+                        "pause_turn" => Stop::Pause,
+                        "refusal" => Stop::Refusal,
+                        other => Stop::Other(other.to_string()),
+                    });
+                }
+            }
+            "message_stop" => {
+                self.is_complete = true;
+                return false;
+            }
+            "error" => {
+                let kind = event.at("error.type").and_then(|kind| kind.as_str()).unwrap_or("error");
+                let why = event.at("error.message").and_then(|why| why.as_str()).unwrap_or("no reason given");
+                self.error = Some(ModelError {
+                    message: format!("{}: {}", kind, why),
+                    is_temporary: kind == "overloaded_error" || kind == "api_error" || kind == "rate_limit_error",
+                    wait_seconds: None,
+                    may_cost: true,
+                });
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+impl Model for Anthropic {
+    fn name(&self) -> String {
+        self.model.clone()
+    }
+
+    fn price(&self) -> Option<Price> {
+        self.price
+    }
+
+    fn send(&self, request: &Request<'_>, on_text: &mut dyn FnMut(&str)) -> Result<Reply, ModelError> {
+        let url = Url::parse(&format!("{}/v1/messages", self.url)).map_err(failed)?;
+        let mut headers = vec![
+            ("Content-Type", "application/json"),
+            ("Accept", "text/event-stream"),
+            ("x-api-key", self.key.as_str()),
+            ("anthropic-version", "2026-10-21"),
+        ];
+        if self.has_fallbacks {
+            headers.push(("anthropic-beta", "server-side-fallback-2026-07-01"));
+        }
+        let body = self.body(request);
+        let mut response = self.client.request("POST", &url, &headers, &body).map_err(failed)?;
+        if response.status != 200 {
+            return Err(refused(&mut response));
+        }
+        let mut reading = Reading {
+            open: Vec::new(),
+            done: Vec::new(),
+            stop: None,
+            usage: Usage::default(),
+            is_complete: false,
+            error: None,
+        };
+        let mut is_garbled = false;
+        response
+            .events(LIMIT, |data| match Json::parse(data) {
+                Ok(event) => reading.event(&event, on_text),
+                Err(_) => {
+                    is_garbled = true;
+                    false
+                }
+            })
+            .map_err(failed)?;
+        if let Some(error) = reading.error {
+            return Err(error);
+        }
+        if is_garbled || !reading.is_complete || !reading.open.is_empty() {
+            return Err(strange("the model's answer broke off"));
+        }
+        match reading.stop {
+            Some(stop) => Ok(Reply { blocks: reading.done, stop: stop, usage: reading.usage }),
+            None => Err(strange("the model's answer has no stop reason")),
+        }
+    }
+}

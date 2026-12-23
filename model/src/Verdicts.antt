@@ -1,0 +1,56 @@
+-- How verdicts combine, as in `Verdict::and` of kernel/src/lib.rt.
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub data Verdict : Type 0 where
+  allow : Verdict
+  ask : Verdict
+  deny : Verdict
+
+abbrev pub stricter : Verdict → Verdict → Verdict
+stricter deny _ = deny
+stricter ask deny = deny
+stricter ask allow = ask
+stricter ask ask = ask
+stricter allow b = b
+
+pub commutes : (a b : Verdict) → stricter a b ≡ stricter b a
+commutes allow allow = refl
+commutes allow ask = refl
+commutes allow deny = refl
+commutes ask allow = refl
+commutes ask ask = refl
+commutes ask deny = refl
+commutes deny allow = refl
+commutes deny ask = refl
+commutes deny deny = refl
+
+pub associates : (a b c : Verdict) → stricter (stricter a b) c ≡ stricter a (stricter b c)
+associates allow b c = refl
+associates deny b c = refl
+associates ask allow c = refl
+associates ask deny c = refl
+associates ask ask allow = refl
+associates ask ask ask = refl
+associates ask ask deny = refl
+
+-- What a list of matching rules says.
+abbrev pub strictest : List Verdict → Verdict
+strictest [] = allow
+strictest (v ∷ rest) = stricter v (strictest rest)
+
+deny-right : (a : Verdict) → stricter a deny ≡ deny
+deny-right allow = refl
+deny-right ask = refl
+deny-right deny = refl
+
+-- THEOREM. One denial decides, wherever it stands among the rules.
+pub a-denial-wins : (before after : List Verdict) → strictest (before ++ (deny ∷ after)) ≡ deny
+a-denial-wins [] after = refl
+a-denial-wins (v ∷ before) after = ap (stricter v) (a-denial-wins before after) ∙ deny-right v
+
+-- THEOREM. Swapping two neighbouring rules changes nothing, so no order of the rules does.
+pub order-is-irrelevant : (a b : Verdict) (rest : List Verdict) →
+  strictest (a ∷ b ∷ rest) ≡ strictest (b ∷ a ∷ rest)
+order-is-irrelevant a b rest =
+  sym (associates a b (strictest rest)) ∙ ap (λ v. stricter v (strictest rest)) (commutes a b) ∙ associates b a (strictest rest)

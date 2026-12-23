@@ -1,0 +1,14 @@
+{
+  "defaults": { "read": "allow", "write": "ask", "destructive": "deny" },
+  "rules": [
+    { "tools": "refund", "when": { "dollars": { "at_least": 0, "at_most": 50 } }, "then": "allow" },
+    {
+      "tools": "refund",
+      "when": { "dollars": { "not": { "at_most": 500 } } },
+      "then": "deny",
+      "because": "Refunds over $500 go through finance."
+    },
+    { "tools": "write_file", "when": { "path": { "under": "drafts" } }, "then": "allow" }
+  ],
+  "max_calls": { "refund": 3 }
+}

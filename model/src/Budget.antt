@@ -1,0 +1,99 @@
+-- One limited quantity, as in `Meter` of kernel/src/lib.rt, over unbounded numbers.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use leb
+from std.Bool use Bool, cond, false
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+pub record Meter : Type 0 where
+  pub limit : ℕ
+  pub spent : ℕ
+  pub held : ℕ
+  pub over : ℕ
+
+-- The invariant.
+abbrev pub Sound : Meter → Type 0
+Sound m = m.spent + m.held ≤ m.limit
+
+abbrev pub fresh : ℕ → Meter
+fresh limit = record { limit = limit; spent = 0; held = 0; over = 0 }
+
+-- A hold needs room, and that nothing has ever gone over. Otherwise the meter stays as it is.
+abbrev pub may_hold : Meter → ℕ → Bool
+may_hold m amount = cond (leb m.over 0) (leb (m.spent + m.held + amount) m.limit) false
+
+abbrev pub hold : Meter → ℕ → Meter
+hold m amount = cond (may_hold m amount) (record m { held = m.held + amount }) m
+
+-- What is spent stops at the room there is, and the rest is counted in `over`.
+abbrev pub room : Meter → ℕ → ℕ
+room m back = m.limit - m.spent - (m.held - back)
+
+abbrev pub settle : Meter → ℕ → ℕ → Meter
+settle m back used = record {
+  limit = m.limit;
+  spent = m.spent + cond (leb used (room m back)) used (room m back);
+  held = m.held - back;
+  over = m.over + (used - room m back);
+}
+
+pub data Op : Type 0 where
+  holds : ℕ → Op
+  settles : ℕ → ℕ → Op
+
+abbrev pub apply : Meter → Op → Meter
+apply m (holds amount) = hold m amount
+apply m (settles back used) = settle m back used
+
+abbrev pub run : Meter → List Op → Meter
+run m [] = m
+run m (op ∷ rest) = run (apply m op) rest
+
+hold-sound : (m : Meter) (amount : ℕ) → Sound m → Sound (hold m amount)
+hold-sound m amount sound = grind
+
+settle-sound : (m : Meter) (back used : ℕ) → Sound m → Sound (settle m back used)
+settle-sound m back used sound = grind
+
+apply-sound : (m : Meter) (op : Op) → Sound m → Sound (apply m op)
+apply-sound m (holds amount) sound = hold-sound m amount sound
+apply-sound m (settles back used) sound = settle-sound m back used sound
+
+-- THEOREM. After any holds and settlements, in any order, what is spent and held is within the limit.
+pub never-past-limit : (m : Meter) (ops : List Op) → Sound m → Sound (run m ops)
+never-past-limit m [] sound = sound
+never-past-limit m (op ∷ rest) sound = never-past-limit (apply m op) rest (apply-sound m op sound)
+
+apply-limit : (m : Meter) (op : Op) → (apply m op).limit ≡ m.limit
+apply-limit m (holds amount) = grind
+apply-limit m (settles back used) = refl
+
+-- THEOREM. No step changes the limit.
+pub limit-is-fixed : (m : Meter) (ops : List Op) → (run m ops).limit ≡ m.limit
+limit-is-fixed m [] = refl
+limit-is-fixed m (op ∷ rest) = limit-is-fixed (apply m op) rest ∙ apply-limit m op
+
+-- THEOREM. If work uses no more than was held for it, nothing goes over, and its use is counted exactly.
+pub honest-work-is-exact : (m : Meter) (back used : ℕ) → Sound m → back ≤ m.held → used ≤ back →
+  ((settle m back used).over ≡ m.over) × ((settle m back used).spent ≡ m.spent + used)
+honest-work-is-exact m back used sound within honest = (grind, grind)
+
+-- THEOREM. Every unit used is counted, as spent or as over.
+pub nothing-is-lost : (m : Meter) (back used : ℕ) →
+  (settle m back used).spent + (settle m back used).over ≡ m.spent + m.over + used
+nothing-is-lost m back used = grind
+
+-- THEOREM. Once anything has gone over, no hold succeeds again.
+pub over-stops-everything : (m : Meter) (amount : ℕ) → 0 < m.over → hold m amount ≡ m
+over-stops-everything m amount past = grind
+
+-- What a sub-agent used, in all.
+abbrev pub used_by : Meter → ℕ
+used_by m = m.spent + m.over
+
+-- THEOREM. A parent that holds a sub-agent's whole limit, and settles what it used, stays within its own
+-- limit, whatever the sub-agent did.
+pub delegation-is-sound : (parent : Meter) (share : ℕ) (ops : List Op) → Sound parent →
+  Sound (settle (hold parent share) share (used_by (run (fresh share) ops)))
+delegation-is-sound parent share ops sound =
+  settle-sound (hold parent share) share (used_by (run (fresh share) ops)) (hold-sound parent share sound)

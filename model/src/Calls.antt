@@ -1,0 +1,261 @@
+-- The life of a tool call, as in `Stage::next` of kernel/src/lib.rt.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from CabasaModel.Verdicts use Verdict, allow, ask, deny
+
+pub data Stage : Type 0 where
+  proposed : Stage
+  waiting : Stage
+  cleared : Stage
+  refused : Stage
+  started : Stage
+  finished : Stage
+  unknown : Stage
+
+pub data Step : Type 0 where
+  rule : Verdict → Step
+  approve : Step
+  reject : Step
+  start : Step
+  finish : Step
+  lose : Step
+  repeats : Step
+
+pub data Next : Type 0 where
+  to : Stage → Next
+  illegal : Next
+
+abbrev pub next : Bool → Stage → Step → Next
+next _ proposed (rule allow) = to cleared
+next _ proposed (rule ask) = to waiting
+next _ proposed (rule deny) = to refused
+next _ proposed approve = illegal
+next _ proposed reject = illegal
+next _ proposed start = illegal
+next _ proposed finish = illegal
+next _ proposed lose = illegal
+next _ proposed repeats = illegal
+next _ waiting (rule allow) = illegal
+next _ waiting (rule ask) = illegal
+next _ waiting (rule deny) = to refused
+next _ waiting approve = to cleared
+next _ waiting reject = to refused
+next _ waiting start = illegal
+next _ waiting finish = illegal
+next _ waiting lose = illegal
+next _ waiting repeats = illegal
+next _ cleared (rule allow) = illegal
+next _ cleared (rule ask) = to waiting
+next _ cleared (rule deny) = to refused
+next _ cleared approve = illegal
+next _ cleared reject = to refused
+next _ cleared start = to started
+next _ cleared finish = illegal
+next _ cleared lose = illegal
+next _ cleared repeats = illegal
+next _ started (rule _) = illegal
+next _ started approve = illegal
+next _ started reject = illegal
+next _ started start = illegal
+next _ started finish = to finished
+next _ started lose = to unknown
+next _ started repeats = illegal
+next _ unknown (rule allow) = illegal
+next _ unknown (rule ask) = illegal
+next _ unknown (rule deny) = to refused
+next _ unknown approve = to cleared
+next _ unknown reject = to refused
+next _ unknown start = illegal
+next _ unknown finish = illegal
+next _ unknown lose = illegal
+next true unknown repeats = to cleared
+next false unknown repeats = illegal
+next _ refused _ = illegal
+next _ finished _ = illegal
+
+-- A step that isn't allowed changes nothing.
+abbrev pub after : Stage → Next → Stage
+after _ (to stage) = stage
+after stage illegal = stage
+
+abbrev pub move : Bool → Stage → Step → Stage
+move repeatable stage step = after stage (next repeatable stage step)
+
+abbrev pub run : Bool → Stage → List Step → Stage
+run repeatable stage [] = stage
+run repeatable stage (step ∷ rest) = run repeatable (move repeatable stage step) rest
+
+-- How often the tool really starts.
+abbrev pub starts_now : Next → Step → ℕ
+starts_now (to _) start = 1
+starts_now (to _) (rule _) = 0
+starts_now (to _) approve = 0
+starts_now (to _) reject = 0
+starts_now (to _) finish = 0
+starts_now (to _) lose = 0
+starts_now (to _) repeats = 0
+starts_now illegal _ = 0
+
+abbrev pub starts : Bool → Stage → List Step → ℕ
+starts repeatable stage [] = 0
+starts repeatable stage (step ∷ rest) =
+  starts_now (next repeatable stage step) step + starts repeatable (move repeatable stage step) rest
+
+-- 1 if a rule allows the call here or a person approves it.
+abbrev pub grant : Step → ℕ
+grant (rule allow) = 1
+grant (rule ask) = 0
+grant (rule deny) = 0
+grant approve = 1
+grant reject = 0
+grant start = 0
+grant finish = 0
+grant lose = 0
+grant repeats = 0
+
+abbrev pub grants : List Step → ℕ
+grants [] = 0
+grants (step ∷ rest) = grant step + grants rest
+
+-- A grant that is there and not yet used.
+abbrev pub unused : Stage → ℕ
+unused cleared = 1
+unused proposed = 0
+unused waiting = 0
+unused refused = 0
+unused started = 0
+unused finished = 0
+unused unknown = 0
+
+-- Each start uses up a grant.
+one-step : (stage : Stage) (step : Step) →
+  starts_now (next false stage step) step + unused (move false stage step) ≤ unused stage + grant step
+one-step proposed (rule allow) = omega
+one-step proposed (rule ask) = omega
+one-step proposed (rule deny) = omega
+one-step proposed approve = omega
+one-step proposed reject = omega
+one-step proposed start = omega
+one-step proposed finish = omega
+one-step proposed lose = omega
+one-step proposed repeats = omega
+one-step waiting (rule allow) = omega
+one-step waiting (rule ask) = omega
+one-step waiting (rule deny) = omega
+one-step waiting approve = omega
+one-step waiting reject = omega
+one-step waiting start = omega
+one-step waiting finish = omega
+one-step waiting lose = omega
+one-step waiting repeats = omega
+one-step cleared (rule allow) = omega
+one-step cleared (rule ask) = omega
+one-step cleared (rule deny) = omega
+one-step cleared approve = omega
+one-step cleared reject = omega
+one-step cleared start = omega
+one-step cleared finish = omega
+one-step cleared lose = omega
+one-step cleared repeats = omega
+one-step refused (rule allow) = omega
+one-step refused (rule ask) = omega
+one-step refused (rule deny) = omega
+one-step refused approve = omega
+one-step refused reject = omega
+one-step refused start = omega
+one-step refused finish = omega
+one-step refused lose = omega
+one-step refused repeats = omega
+one-step started (rule allow) = omega
+one-step started (rule ask) = omega
+one-step started (rule deny) = omega
+one-step started approve = omega
+one-step started reject = omega
+one-step started start = omega
+one-step started finish = omega
+one-step started lose = omega
+one-step started repeats = omega
+one-step finished (rule allow) = omega
+one-step finished (rule ask) = omega
+one-step finished (rule deny) = omega
+one-step finished approve = omega
+one-step finished reject = omega
+one-step finished start = omega
+one-step finished finish = omega
+one-step finished lose = omega
+one-step finished repeats = omega
+one-step unknown (rule allow) = omega
+one-step unknown (rule ask) = omega
+one-step unknown (rule deny) = omega
+one-step unknown approve = omega
+one-step unknown reject = omega
+one-step unknown start = omega
+one-step unknown finish = omega
+one-step unknown lose = omega
+one-step unknown repeats = omega
+
+starts-within : (stage : Stage) (steps : List Step) → starts false stage steps ≤ unused stage + grants steps
+starts-within stage [] = omega
+starts-within stage (step ∷ rest) = omega (one-step stage step, starts-within (move false stage step) rest)
+
+-- THEOREM. A tool that isn't repeatable starts at most once for each time that a rule allowed the call or a
+-- person approved it, over any steps at all, with any crashes among them.
+pub every-start-was-granted : (steps : List Step) → starts false proposed steps ≤ grants steps
+every-start-was-granted steps = omega (starts-within proposed steps)
+
+-- THEOREM. A refused call never starts, whatever happens next.
+pub refused-never-starts : (repeatable : Bool) (steps : List Step) → starts repeatable refused steps ≡ 0
+refused-never-starts _ [] = refl
+refused-never-starts repeatable (step ∷ rest) = omega (refused-never-starts repeatable rest)
+
+-- THEOREM. A call that a rule denied never starts, not even if someone approves it afterwards.
+pub denied-never-starts : (repeatable : Bool) (steps : List Step) →
+  starts repeatable proposed (rule deny ∷ steps) ≡ 0
+denied-never-starts repeatable steps = omega (refused-never-starts repeatable steps)
+
+-- THEOREM. A finished call never starts again.
+pub finished-never-restarts : (repeatable : Bool) (steps : List Step) → starts repeatable finished steps ≡ 0
+finished-never-restarts _ [] = refl
+finished-never-restarts repeatable (step ∷ rest) = omega (finished-never-restarts repeatable rest)
+
+abbrev pub approval : Step → ℕ
+approval approve = 1
+approval (rule _) = 0
+approval reject = 0
+approval start = 0
+approval finish = 0
+approval lose = 0
+approval repeats = 0
+
+abbrev pub approvals : List Step → ℕ
+approvals [] = 0
+approvals (step ∷ rest) = approval step + approvals rest
+
+-- THEOREM. A call that waits for a person doesn't start until someone approves it.
+pub waiting-needs-a-person : (repeatable : Bool) (steps : List Step) → approvals steps ≡ 0 →
+  starts repeatable waiting steps ≡ 0
+waiting-needs-a-person _ [] _ = refl
+waiting-needs-a-person repeatable (rule allow ∷ rest) none = omega (waiting-needs-a-person repeatable rest omega)
+waiting-needs-a-person repeatable (rule ask ∷ rest) none = omega (waiting-needs-a-person repeatable rest omega)
+waiting-needs-a-person repeatable (rule deny ∷ rest) none = omega (refused-never-starts repeatable rest)
+waiting-needs-a-person repeatable (approve ∷ rest) none = absurd omega
+waiting-needs-a-person repeatable (reject ∷ rest) none = omega (refused-never-starts repeatable rest)
+waiting-needs-a-person repeatable (start ∷ rest) none = omega (waiting-needs-a-person repeatable rest omega)
+waiting-needs-a-person repeatable (finish ∷ rest) none = omega (waiting-needs-a-person repeatable rest omega)
+waiting-needs-a-person repeatable (lose ∷ rest) none = omega (waiting-needs-a-person repeatable rest omega)
+waiting-needs-a-person repeatable (repeats ∷ rest) none = omega (waiting-needs-a-person repeatable rest omega)
+
+-- THEOREM. After a crash, a tool that isn't repeatable doesn't start again until someone approves that.
+pub lost-needs-a-person : (steps : List Step) → approvals steps ≡ 0 → starts false unknown steps ≡ 0
+lost-needs-a-person [] _ = refl
+lost-needs-a-person (rule allow ∷ rest) none = omega (lost-needs-a-person rest omega)
+lost-needs-a-person (rule ask ∷ rest) none = omega (lost-needs-a-person rest omega)
+lost-needs-a-person (rule deny ∷ rest) none = omega (refused-never-starts false rest)
+lost-needs-a-person (approve ∷ rest) none = absurd omega
+lost-needs-a-person (reject ∷ rest) none = omega (refused-never-starts false rest)
+lost-needs-a-person (start ∷ rest) none = omega (lost-needs-a-person rest omega)
+lost-needs-a-person (finish ∷ rest) none = omega (lost-needs-a-person rest omega)
+lost-needs-a-person (lose ∷ rest) none = omega (lost-needs-a-person rest omega)
+lost-needs-a-person (repeats ∷ rest) none = omega (lost-needs-a-person rest omega)

@@ -1,0 +1,12 @@
+[package]
+name = "cabasa-kernel"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Cabasa's safety core: budgets, verdicts and the life of a tool call"
+
+[lib]
+path = "rust/lib.rs"
+
+[lints]
+workspace = true
