@@ -6,6 +6,12 @@ name = "cabasa"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+rust-version = "1.89"
+repository = "https://github.com/zimkk/cabasa"
+readme = "README.md"
+keywords = ["agent", "llm", "claude", "mcp", "verified"]
+categories = ["api-bindings", "development-tools"]
+include = ["/src", "/examples", "/policies", "/bench", "/build.rs", "/README.md", "/CHANGELOG.md", "/SECURITY.md", "/LICENSE", "/docs"]
 description = "An agent framework with a machine-checked safety core, for Rattle and Rust"
 
 [features]
@@ -16,7 +22,7 @@ tls = []
 process = []
 
 [dependencies]
-cabasa-kernel = { path = "kernel" }
+cabasa-kernel = { version = "0.1.0", path = "kernel" }
 
 [profile.release]
 lto = true

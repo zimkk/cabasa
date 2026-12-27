@@ -88,6 +88,18 @@ fn dollars(cost: u64) -> String {
     format!("${}.{:04}", cost / 1_000_000, cost % 1_000_000 / 100)
 }
 
+/// How a new project gets the Cabasa that this command came from.
+fn dependency() -> String {
+    let source = env!("CARGO_MANIFEST_DIR");
+    if source.contains("/registry/src/") {
+        format!("\"{}\"", env!("CARGO_PKG_VERSION"))
+    } else if source.contains("/git/checkouts/") {
+        "{ git = \"https://github.com/zimkk/cabasa\" }".to_string()
+    } else {
+        format!("{{ path = {:?} }}", source)
+    }
+}
+
 fn new(folder: &str) -> Result<(), String> {
     let name = match folder.trim_end_matches('/').rsplit('/').next() {
         Some(name) if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => {
@@ -99,9 +111,9 @@ fn new(folder: &str) -> Result<(), String> {
     std::fs::create_dir(folder).map_err(fail)?;
     std::fs::create_dir(format!("{}/src", folder)).map_err(fail)?;
     let manifest = format!(
-        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ncabasa = {{ path = \"{}\" }}\n",
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ncabasa = {}\n",
         name,
-        env!("CARGO_MANIFEST_DIR")
+        dependency()
     );
     std::fs::write(format!("{}/Cargo.toml", folder), manifest).map_err(fail)?;
     std::fs::write(format!("{}/src/main.rs", folder), MAIN).map_err(fail)?;
@@ -114,6 +126,7 @@ fn describe(kind: &str, data: &Json) -> String {
     let call = data.text("call");
     match kind {
         "start" => format!("{} on {}", data.text("agent"), data.text("model")),
+        "shorten" => format!("replaced the conversation by notes: {}", line(data.text("text"), 160)),
         "user" => line(data.text("text"), 160),
         "reply" => {
             let used = data.get("used").cloned().unwrap_or(Json::Null);

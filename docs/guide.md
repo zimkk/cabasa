@@ -40,7 +40,7 @@ An `Outcome` has the text, the JSON if you asked for it, what the run used, and 
 
 - `Status::Done`.
 - `Status::Paused(calls)`: these calls wait for a person.
-- `Status::Stopped(why)`: a limit has no room for another turn, the model declined, or the provider failed for good.
+- `Status::Stopped(why)`: a limit has no room for another turn, someone stopped it, the model declined, or the provider failed for good.
 
 `run.say` gives an `Err` only when the run itself can't go on, as when the disk is full.
 
@@ -50,7 +50,26 @@ To go on later, also in another process or after a crash, open the journal and r
 let outcome = agent.start(Journal::open("run.jsonl")?)?.resume()?;
 ```
 
+`Journal::at` opens the file if there is one, and else starts it.
+
 Build the agent as before. The journal has the conversation and all decisions, but not your tools, policy or limits. The limits stay those that the run began with. The policy is the present one: calls that were allowed but hadn't started are checked again.
+
+### Stop a run
+
+```rust
+let stopper = run.stopper();           // give this to another thread, as for a button
+stopper.stop();
+```
+
+This cuts the model's answer off, also in a sub-agent. A tool that has started ends first, and no other starts. The outcome is `Stopped`, and `run.resume()` goes on. To say something else instead, first drop what is still open with `run.reject_all("dana", "Never mind.")`.
+
+An answer that is cut off counts with all that was held for it, since nobody knows what it cost.
+
+### Long conversations
+
+Once a conversation has 150,000 tokens, the model writes notes that replace it: what you asked for, what was done, and what is left. This is one more turn, and it comes out of the same limits. Your last message stays word for word, and the journal keeps everything. Policy, limits and approvals aren't part of the conversation, so notes can't change them.
+
+`.shorten_at(tokens)` sets another length, and `u64::MAX` turns it off. For a small model set about half of what it can read.
 
 ## Approvals
 
@@ -86,7 +105,7 @@ Before each request, Cabasa sets aside the most that it can use: an estimate of 
 
 A limit on money needs the model's price. Cabasa knows those of current Claude models at list price. For others set `.price(...)`.
 
-The provider counts tokens after the fact, so the estimate can be too low. Then the last answer can pass the limit by that difference. The excess is counted, and nothing starts after it. An answer that breaks off counts in full, since nobody knows what it cost.
+The provider counts tokens after the fact, so the estimate can be too low. Then the last answer can pass the limit by that difference. The excess is counted, and nothing starts after it. An answer that breaks off counts in full, since nobody knows what it cost. So does one from a server that doesn't say how many tokens it used.
 
 ## Sub-agents
 
@@ -114,9 +133,19 @@ let tools = Mcp::new("https://mcp.example.com/mcp")
     .tools()?;
 ```
 
+Or a program on this machine:
+
+```rust
+let tools = Mcp::program("npx", &["-y", "@modelcontextprotocol/server-filesystem", "drafts"])
+    .variable("TOKEN", &token)
+    .tools()?;
+```
+
+It starts with the first request and ends with the last of its tools. It gets `PATH`, `HOME` and a few more of your variables, but not the rest, which could hold your keys. What it writes to its standard error goes to yours. The policy decides on its calls, but the program itself can do whatever you can, so run only what you trust.
+
 Every tool counts as one that writes unless `reads` names it, since a server's own word on that can't be trusted. `pinned` refuses the server's tools if a name, description or schema has changed since you looked. To get the value, pin to `"0"` and read the error.
 
-Only servers over HTTP work. Those over standard input don't, since Rattle can't start processes. Cabasa doesn't do the OAuth login itself, so pass a token.
+Cabasa doesn't do the OAuth login itself, so pass a token. In a Rattle build only servers over HTTP work, since Rattle can't start programs.
 
 ## Models
 
@@ -127,6 +156,8 @@ OpenAi::new("http://localhost:11434/v1", "qwen3", "")          // any server wit
 
 - For Claude, prompt caching is on. So is the beta that lets another Claude model answer where the first declines, which `.fallbacks(false)` turns off. Then such a turn costs what that model costs, while Cabasa counts the price of the one that you named.
 - Claude Opus 5.6 needs 30 days of data retention at Anthropic. Organizations with zero retention can use `claude-opus-5-5`.
+- The longest answer is 64,000 tokens. Many local servers refuse that, so set `.max_tokens(4_000)` on the agent, and `.shorten_at(...)` too.
+- OpenAI's own servers want `.limit_field("max_completion_tokens")`.
 - For another provider, implement [`Model`](../src/model.rs), which has three methods.
 
 `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` and `SSL_CERT_DIR` work as usual. To trust only your own authority, set both of the last two, since each replaces just one of the places where OpenSSL looks.
@@ -152,4 +183,5 @@ The real tools, policy, limits and journal run, and only the model is a script. 
 - **Many runs:** an `Agent` is shared by any number of threads, and each run has its own journal. One thread per run is fine for thousands of runs.
 - **Several machines:** put the journal on a disk that whoever resumes can reach. A lock lets only one process have it open. Network file systems without working locks aren't safe for this.
 - **Secrets:** the journal holds everything that the model and the tools said. Protect and delete it like the data in it.
+- **Tools that hang or panic:** Cabasa has no time limit for a tool, so give yours one. A panic in a tool ends the run like a crash, and the journal shows the call as cut off. Return `Err` instead.
 - **Untrusted text:** a web page or an email can talk a model into anything. Assume so, and let the policy limit what the tools can do. That is what it is for.

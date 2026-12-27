@@ -19,7 +19,7 @@
 | [`journal.rs`](../src/journal.rs) | Writes, checks and locks the record |
 | [`policy.rs`](../src/policy.rs), [`schema.rs`](../src/schema.rs) | Judge a call |
 | [`models/`](../src/models) | Translate for each provider |
-| [`mcp.rs`](../src/mcp.rs) | Tools of MCP servers |
+| [`mcp.rs`](../src/mcp.rs), [`process.rs`](../src/process.rs) | Tools of MCP servers, and those of them that are programs |
 | [`http.rs`](../src/http.rs), [`tls.rs`](../src/tls.rs) | The network. `tls.rs` has the only `unsafe` code |
 
 ## A step
@@ -50,6 +50,7 @@ Each line is an object with `number`, `time` (seconds since 1970), `kind`, `data
 | `start` | A run begins, with its limits |
 | `user` | Someone gave it something to do |
 | `turn`, then `reply` or `fail` | A request to the model. `turn` has what was held, and the others what was used |
+| `turn`, then `shorten` or `fail` | A request for notes. `shorten` has them, and they replace the conversation |
 | `rule` | The policy decided on a call |
 | `approve`, `reject` | A person did, or a limit had no room |
 | `begin`, then `finish` | A tool ran |

@@ -55,4 +55,4 @@ Two limits. Without a key, whoever can write the file can make a new chain, so g
 
 ## Report a problem
 
-There is no public repository yet, so there is no address either. This line changes when there is one.
+[SECURITY.md](../SECURITY.md) says how, in private.

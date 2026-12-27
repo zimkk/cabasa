@@ -3,6 +3,10 @@ name = "cabasa-kernel"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+rust-version = "1.89"
+repository = "https://github.com/zimkk/cabasa"
+readme = "README.md"
+include = ["/rust", "/src", "/specs", "/proofs", "/README.md"]
 description = "Cabasa's safety core: budgets, verdicts and the life of a tool call"
 
 [lib]

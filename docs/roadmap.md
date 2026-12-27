@@ -1,9 +1,9 @@
 # Not there yet
 
-- Shortening a long conversation. Today a run stops when the context or the token limit is full.
 - Traces for OpenTelemetry. `on_event` has the data.
 - Images and documents as input.
-- OAuth for MCP servers, and servers over standard input.
+- OAuth for MCP servers. Pass a token until then.
+- A time limit for a tool. One that hangs holds up its run.
 - Memory and search over documents. Both can be tools.
-- A test against the live Claude and OpenAI APIs.
-- Windows and macOS. Only Linux is tested.
+- Windows without WSL.
+- MCP servers as programs in a Rattle build, since Rattle can't start one.

@@ -11,15 +11,16 @@ Most agent frameworks treat a budget or an approval as a feature of the loop. In
 
 [docs/safety.md](docs/safety.md) says exactly what is proved, what is only tested, and what you have to trust.
 
-> **Status: 0.1, a first version.** Rattle itself is a research preview, and its authors say not to deploy it. Cabasa has been tested against mock model servers, not yet against a paid model API. Try it, but don't hand it anything that matters yet.
+> **Status: 0.1, a first version.** Rattle itself is a research preview, and its authors say not to deploy it. @@LIVE@@ Try it, but don't hand it anything that matters yet.
 
 ## Try it in a minute
 
 This uses the Rust compiler. [Cabasa and Rattle](docs/rattle.md) shows the build with Rattle.
 
-You need Rust 1.89 or later, and OpenSSL 3 with its headers (`libssl-dev` or `openssl-devel`). This needs no API key:
+You need Linux or macOS, Rust 1.89 or later, and OpenSSL 3 with its headers (`libssl-dev`, `openssl-devel`, or `openssl@3` from Homebrew). Windows works through WSL. This needs no API key:
 
 ```sh
+git clone https://github.com/zimkk/cabasa && cd cabasa
 cargo run --example offline                                  # an agent wants to pay a refund, and stops to ask
 cargo run --bin cabasa -- waiting offline.jsonl              # what it wants to do
 cargo run --bin cabasa -- approve offline.jsonl 2.1          # you agree
@@ -64,11 +65,12 @@ fn main() -> Result<(), String> {
 |---|---|
 | **Models** | Claude, any server with the OpenAI chat format (also local ones), or your own `Model` |
 | **Tools** | Closures with typed fields, checked against a JSON Schema before they run. Tools that only read run in parallel |
-| **MCP** | Tools of MCP servers over HTTP, for the protocol of 2026-07-28 and the one before it, with pinning against changed tools |
+| **MCP** | Tools of MCP servers, over HTTP or as programs on your machine, for the protocol of 2026-07-28 and the one before it, with pinning against changed tools |
 | **Policies** | Allow, ask or deny by tool and by input, in code or in a [JSON file](docs/policy.md) that a security team can own |
 | **Approvals** | At once in the terminal, or days later from another process |
 | **Limits** | Turns, tool calls, tokens and dollars, checked before the money is spent. Sub-agents draw on their caller's |
 | **Journal** | Every step in one file, hash-chained, with an optional secret key. A run resumes from it after a crash |
+| **Long runs** | A conversation that gets too long is replaced by the model's own notes. Stop a run at any moment, and go on later |
 | **Sub-agents** | An agent is a tool of another, with its own model, policy and share of the budget |
 | **Structured output** | JSON that fits your schema, or a clear failure |
 | **Tests** | `Script` stands in for a model, so agents can be tested offline |
@@ -94,6 +96,7 @@ These measure the framework, not the model, and Cabasa was built with the Rust c
 - [Architecture](docs/architecture.md): how the parts fit, and the journal's format
 - [Cabasa and Rattle](docs/rattle.md): building and proving it with Rattle, and related projects
 - [Benchmarks](docs/benchmarks.md)
+- [Changes](CHANGELOG.md), and how to [contribute](CONTRIBUTING.md) or [report a security problem](SECURITY.md)
 - [Roadmap](docs/roadmap.md)
 
 `./test.sh` runs all checks.
