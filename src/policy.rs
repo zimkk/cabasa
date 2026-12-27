@@ -147,6 +147,24 @@ pub struct Decision {
     pub because: String,
 }
 
+impl Decision {
+    /// A person decides.
+    pub fn ask(because: &str) -> Decision {
+        Decision { verdict: "ask", because: because.to_string() }
+    }
+
+    /// The call never runs.
+    pub fn deny(because: &str) -> Decision {
+        Decision { verdict: "deny", because: because.to_string() }
+    }
+
+    /// The stricter of two.
+    pub(crate) fn and(self, other: Decision) -> Decision {
+        let both = name_of(verdict(self.verdict).and(verdict(other.verdict)));
+        if both == self.verdict { self } else { other }
+    }
+}
+
 /// Rules on which tool calls run. docs/policy.md has the format of a policy in a file.
 #[derive(Clone, Debug)]
 pub struct Policy {

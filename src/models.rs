@@ -1,10 +1,12 @@
 //! The providers that come with Cabasa.
 
 mod anthropic;
+mod backup;
 mod openai;
 mod script;
 
 pub use anthropic::Anthropic;
+pub use backup::Backup;
 pub use openai::OpenAi;
 pub use script::Script;
 

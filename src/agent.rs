@@ -2,16 +2,19 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use cabasa_kernel::{Amount, Stage};
 
+use crate::budget::Budget;
+use crate::image::Image;
 use crate::journal::Journal;
 use crate::json::Json;
 use crate::model::{Block, Message, Model, ModelError, Price, Reply, Request, Role, Stop, ToolSpec, Usage};
-use crate::policy::Policy;
+use crate::policy::{Decision, Policy};
 use crate::state::{Call, State, amount_to_json, blocks_to_json, stop_to_text, text_of};
-use crate::tool::{Effect, Tool, Work};
+use crate::tool::{Effect, Function, Tool, Work};
 
 /// The most that a run may use. A run stops before a step that could go past one of these.
 #[derive(Clone, Copy, Debug)]
@@ -64,7 +67,7 @@ impl Limits {
         self
     }
 
-    fn amount(&self) -> Amount {
+    pub(crate) fn amount(&self) -> Amount {
         Amount { turns: self.turns, calls: self.tool_calls, tokens: self.tokens, cost: self.cost.unwrap_or(u64::MAX) }
     }
 }
@@ -79,6 +82,8 @@ pub enum Event<'a> {
     Retrying { why: &'a str, seconds: u64 },
     /// A long conversation was replaced by these notes. The journal still has all of it.
     Shortened { notes: &'a str },
+    /// The answer didn't pass its checks, and goes back to the model.
+    Corrected { why: &'a str },
     /// An answer is whole. `cost` is in millionths of a dollar.
     Replied { usage: Usage, cost: u64 },
     /// `verdict` is `allow`, `ask` or `deny`.
@@ -101,6 +106,8 @@ pub enum Answer {
 }
 
 type OnEvent = dyn Fn(&str, &Event<'_>) + Send + Sync;
+type Check = dyn Fn(&str) -> Result<(), String> + Send + Sync;
+type Rule = dyn Fn(&Call) -> Option<Decision> + Send + Sync;
 type Approver = dyn Fn(&Call) -> Answer + Send + Sync;
 
 /// Everything that an agent is, but no run of it. Threads can share one.
@@ -117,6 +124,10 @@ pub struct Agent {
     retries: u32,
     shorten_at: u64,
     output: Option<Json>,
+    checks: Vec<Arc<Check>>,
+    corrections: u32,
+    rules: Vec<Arc<Rule>>,
+    budget: Option<Budget>,
     on_event: Option<Arc<OnEvent>>,
     approver: Option<Arc<Approver>>,
 }
@@ -186,6 +197,10 @@ impl Agent {
                 retries: 4,
                 shorten_at: 150_000,
                 output: None,
+                checks: Vec::new(),
+                corrections: 2,
+                rules: Vec::new(),
+                budget: None,
                 on_event: None,
                 approver: None,
             },
@@ -213,6 +228,7 @@ impl Agent {
             seconds: limits.seconds,
             approver: self.approver.clone().or(caller.and_then(|caller| caller.approver.clone())),
             on_event: self.on_event.clone().or(caller.and_then(|caller| caller.on_event.clone())),
+            budget: self.budget.clone().or(caller.and_then(|caller| caller.budget.clone())),
             stopper: caller.map(|caller| caller.stopper.clone()).unwrap_or(Stopper::new()),
             is_root: caller.is_none(),
         };
@@ -222,6 +238,7 @@ impl Agent {
                 Json::object(vec![
                     ("agent", Json::str(&self.name)),
                     ("model", Json::Str(self.model.name())),
+                    ("provider", Json::Str(self.model.provider())),
                     ("limits", amount_to_json(limits.amount())),
                 ]),
                 false,
@@ -279,8 +296,15 @@ impl Agent {
             Ok(input) => input,
             Err(_) => return failed("the input isn't JSON".to_string()),
         };
-        match self.tool(&call.tool).map(|tool| &tool.work) {
-            Some(Work::Function(function)) => Done { result: function(input), used: once, journal: Json::Null },
+        let tool = self.tool(&call.tool);
+        match tool.map(|tool| &tool.work) {
+            Some(Work::Function(function)) => {
+                let result = match tool.and_then(|tool| tool.longest) {
+                    None => function(input),
+                    Some(longest) => run_for(longest, function.clone(), input.clone()),
+                };
+                Done { result: result, used: once, journal: Json::Null }
+            }
             Some(Work::Agent(agent, share)) => {
                 // It keeps its own limits, those of its share, and what its caller still had.
                 let own = &agent.limits;
@@ -323,6 +347,23 @@ impl Agent {
                 Done { result: result, used: used, journal: journal }
             }
             _ => failed("the tool is gone".to_string()),
+        }
+    }
+}
+
+/// Runs a tool on a thread of its own, and leaves it behind if it takes too long.
+fn run_for(longest: u64, function: Arc<Function>, input: Json) -> Result<String, String> {
+    let (sender, answer) = channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(function(&input));
+    });
+    match answer.recv_timeout(Duration::from_secs(longest)) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => {
+            Err(format!("The tool gave no answer in {} seconds. It may still take effect.", longest))
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            Err("The tool broke off, so it may or may not have taken effect.".to_string())
         }
     }
 }
@@ -401,6 +442,33 @@ impl Builder {
         self
     }
 
+    /// Checks the last answer's text. An `Err` goes back to the model, which tries again. Several checks all have
+    /// to pass, after the schema of `output`.
+    pub fn check<F: Fn(&str) -> Result<(), String> + Send + Sync + 'static>(mut self, function: F) -> Builder {
+        self.agent.checks.push(Arc::new(function));
+        self
+    }
+
+    /// How often an answer goes back to the model before the run stops, 2 times unless you set this.
+    pub fn corrections(mut self, count: u32) -> Builder {
+        self.agent.corrections = count;
+        self
+    }
+
+    /// Judges each call in code, beside the policy. It can only make the policy stricter, and `None` says nothing.
+    /// It has to be quick, and may come more than once for a call.
+    pub fn rule<F: Fn(&Call) -> Option<Decision> + Send + Sync + 'static>(mut self, function: F) -> Builder {
+        self.agent.rules.push(Arc::new(function));
+        self
+    }
+
+    /// Shares a budget with other runs. A run waits while others hold what it needs, and stops once it is used up.
+    /// Sub-agents draw on it too.
+    pub fn budget(mut self, budget: &Budget) -> Builder {
+        self.agent.budget = Some(budget.clone());
+        self
+    }
+
     /// Calls this with the agent's name at each event. It may come from several threads at once.
     pub fn on_event<F: Fn(&str, &Event<'_>) + Send + Sync + 'static>(mut self, function: F) -> Builder {
         self.agent.on_event = Some(Arc::new(function));
@@ -429,7 +497,8 @@ impl Builder {
                 return Err(format!("two tools are named `{}`", name));
             }
         }
-        let mut unpriced = if agent.limits.cost.is_some() { agent.unpriced() } else { None };
+        let is_shared = agent.budget.as_ref().is_some_and(|budget| budget.limits_cost());
+        let mut unpriced = if is_shared || agent.limits.cost.is_some() { agent.unpriced() } else { None };
         for tool in agent.tools.iter() {
             if let (None, Work::Agent(helper, share)) = (&unpriced, &tool.work) {
                 if share.cost.is_some() {
@@ -453,6 +522,7 @@ pub struct Run<'a> {
     seconds: u64,
     approver: Option<Arc<Approver>>,
     on_event: Option<Arc<OnEvent>>,
+    budget: Option<Budget>,
     stopper: Stopper,
     /// Whether no other run called this one.
     is_root: bool,
@@ -489,6 +559,41 @@ the notes, and not what is above. Include:
 - what is left to do
 Answer with the notes only, and don't call a tool.";
 
+/// What to hold for a request that reads `context` tokens, or what has no room for it. The answer gets as many tokens
+/// as fit.
+fn room(left: Amount, context: u64, fees: u64, price: Option<Price>, max_tokens: u64) -> Result<Amount, &'static str> {
+    if left.turns == 0 {
+        return Err("turns");
+    }
+    let least = SMALLEST_ANSWER.min(max_tokens);
+    let mut longest = max_tokens.min(left.tokens.saturating_sub(context));
+    if longest < least {
+        return Err("tokens");
+    }
+    let mut cost = 0;
+    if let Some(price) = price {
+        let dearest = Price { input: price.input.max(price.cache_write), ..price };
+        let reading = dearest.of(&Usage { input: context, fees: fees, ..Usage::default() });
+        let affordable = (left.cost.saturating_sub(reading) as u128 * 1_000_000) / (price.output.max(1) as u128);
+        longest = longest.min(affordable.min(u64::MAX as u128) as u64);
+        if longest < least {
+            return Err("cost");
+        }
+        cost = dearest.of(&Usage { input: context, output: longest, fees: fees, ..Usage::default() });
+    }
+    Ok(Amount { turns: 1, calls: 0, tokens: context + longest, cost: cost })
+}
+
+const NOTHING: Amount = Amount { turns: 0, calls: 0, tokens: 0, cost: 0 };
+
+/// Some number below 250.
+fn jitter() -> u64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => since.subsec_nanos() as u64 / 1000 % 250,
+        Err(_) => 0,
+    }
+}
+
 /// The fewest tokens for an answer that make a request worth sending.
 const SMALLEST_ANSWER: u64 = 256;
 
@@ -507,6 +612,8 @@ fn size_of(message: &Message) -> u64 {
                         }
                 }
                 Block::Answer { id, content, .. } => id.len() + content.len(),
+                // No provider counts more than some 5,000 tokens for one.
+                Block::Image { .. } => 10_000,
                 Block::Opaque(json) => json.to_string().len(),
             } as u64;
     }
@@ -556,7 +663,19 @@ impl<'a> Run<'a> {
 
     /// Gives the agent something to do, and works until it is done, paused or stopped.
     pub fn say(&mut self, text: &str) -> Result<Outcome, String> {
-        self.record("user", Json::object(vec![("text", Json::str(text))]), false)?;
+        self.show(text, &[])
+    }
+
+    /// Like `say`, with pictures.
+    pub fn show(&mut self, text: &str, images: &[Image]) -> Result<Outcome, String> {
+        let mut data = vec![("text", Json::str(text))];
+        if !images.is_empty() {
+            let one = |image: &Image| {
+                Json::object(vec![("image", Json::str(&image.media)), ("data", Json::str(&image.data))])
+            };
+            data.push(("images", Json::Array(images.iter().map(one).collect())));
+        }
+        self.record("user", Json::object(data), false)?;
         self.resume()
     }
 
@@ -631,7 +750,15 @@ impl<'a> Run<'a> {
             }
             if !self.state.wants_model {
                 let status = match &self.state.stop {
-                    Stop::End | Stop::Tools | Stop::Pause => Status::Done,
+                    Stop::End | Stop::Tools | Stop::Pause => match self.flaw_of_answer() {
+                        None => Status::Done,
+                        Some(why) if self.state.corrections < self.agent.corrections => {
+                            self.record("correct", Json::object(vec![("why", Json::str(&why))]), false)?;
+                            self.tell(&Event::Corrected { why: &why });
+                            continue;
+                        }
+                        Some(why) => Status::Stopped(why),
+                    },
                     Stop::Length => Status::Stopped("the answer was cut off at its longest length".to_string()),
                     Stop::Refusal => Status::Stopped("the model declined".to_string()),
                     Stop::Other(why) => Status::Stopped(format!("the model stopped: {}", why)),
@@ -641,6 +768,7 @@ impl<'a> Run<'a> {
             let is_long = self.state.messages.len() > 2 && self.context_size() > self.agent.shorten_at;
             match self.turn(is_long, begun)? {
                 Turn::Replied => failures = 0,
+                Turn::Busy => std::thread::sleep(Duration::from_millis(20)),
                 Turn::NoRoom(what) => {
                     return self
                         .outcome(Status::Stopped(format!("the limit on {} leaves no room for another turn", what)));
@@ -657,7 +785,8 @@ impl<'a> Run<'a> {
                         None => 1u64 << (failures - 1).min(5),
                     };
                     self.tell(&Event::Retrying { why: &error.message, seconds: seconds });
-                    let end = Instant::now() + Duration::from_secs(seconds);
+                    // Up to a quarter more, so that many runs that failed together don't come back together.
+                    let end = Instant::now() + Duration::from_millis(seconds * (1000 + jitter()));
                     while Instant::now() < end && self.ending(begun).is_none() {
                         std::thread::sleep(Duration::from_millis(50));
                     }
@@ -666,19 +795,31 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn outcome(&mut self, status: Status) -> Result<Outcome, String> {
+    /// Why the last answer can't be the result.
+    fn flaw_of_answer(&self) -> Option<String> {
         let text = self.state.text();
-        let mut status = status;
-        let mut json = None;
-        if let (Status::Done, Some(schema)) = (&status, &self.agent.output) {
+        if let Some(schema) = &self.agent.output {
             match Json::parse(&text) {
-                Ok(value) => match crate::schema::check(schema, &value) {
-                    Ok(()) => json = Some(value),
-                    Err(why) => status = Status::Stopped(format!("the answer doesn't fit its schema: {}", why)),
-                },
-                Err(why) => status = Status::Stopped(format!("the answer isn't JSON: {}", why)),
+                Ok(value) => {
+                    if let Err(why) = crate::schema::check(schema, &value) {
+                        return Some(format!("the answer doesn't fit its schema: {}", why));
+                    }
+                }
+                Err(why) => return Some(format!("the answer isn't JSON: {}", why)),
             }
         }
+        for check in self.agent.checks.iter() {
+            if let Err(why) = check(&text) {
+                return Some(why);
+            }
+        }
+        None
+    }
+
+    fn outcome(&mut self, status: Status) -> Result<Outcome, String> {
+        let text = self.state.text();
+        let has_json = matches!(status, Status::Done) && self.agent.output.is_some();
+        let json = if has_json { Json::parse(&text).ok() } else { None };
         let word = match &status {
             Status::Done => "done".to_string(),
             Status::Paused(_) => "paused".to_string(),
@@ -706,29 +847,36 @@ impl<'a> Run<'a> {
     /// Asks the model for its next answer, or for notes to replace the conversation.
     fn turn(&mut self, is_shortening: bool, begun: Instant) -> Result<Turn, String> {
         let agent = self.agent;
-        let left = self.state.ledger.left();
-        if left.turns == 0 {
-            return Ok(Turn::NoRoom("turns"));
-        }
-        let context = self.context_size() + if is_shortening { SHORTEN.len() as u64 } else { 0 };
-        let mut longest = agent.max_tokens.min(left.tokens.saturating_sub(context));
-        if longest < SMALLEST_ANSWER.min(agent.max_tokens) {
-            return Ok(Turn::NoRoom("tokens"));
-        }
         let price = agent.model.price();
-        let mut cost = 0;
-        if let Some(price) = price {
-            let dearest = Price { input: price.input.max(price.cache_write), ..price };
-            let reading = dearest.of(&Usage { input: context, ..Usage::default() });
-            let affordable = (left.cost.saturating_sub(reading) as u128 * 1_000_000) / (price.output.max(1) as u128);
-            longest = longest.min(affordable.min(u64::MAX as u128) as u64);
-            if longest < SMALLEST_ANSWER.min(agent.max_tokens) {
-                return Ok(Turn::NoRoom("cost"));
+        let extra = agent.model.extra();
+        let context = self.context_size() + extra.input + if is_shortening { SHORTEN.len() as u64 } else { 0 };
+        let mut held = match room(self.state.ledger.left(), context, extra.fees, price, agent.max_tokens) {
+            Ok(held) => held,
+            Err(what) => return Ok(Turn::NoRoom(what)),
+        };
+        if let Some(budget) = &self.budget {
+            let shared = room(budget.left(), context, extra.fees, price, agent.max_tokens);
+            let is_less = shared.map(|shared| shared.tokens < held.tokens).unwrap_or(true);
+            // Others may give back most of what they hold, and a longer answer is worth the wait.
+            if is_less && budget.is_waited_on() {
+                return Ok(Turn::Busy);
             }
-            cost = dearest.of(&Usage { input: context, output: longest, ..Usage::default() });
+            match shared {
+                Ok(shared) if is_less => held = shared,
+                Ok(_) => {}
+                Err(_) => return Ok(Turn::NoRoom("the shared budget")),
+            }
+            // Another run may have been faster.
+            if !budget.hold(held) {
+                return Ok(Turn::Busy);
+            }
         }
-        let held = Amount { turns: 1, calls: 0, tokens: context + longest, cost: cost };
-        self.record("turn", Json::object(vec![("held", amount_to_json(held))]), false)?;
+        let longest = held.tokens - context;
+        let recorded = self.record("turn", Json::object(vec![("held", amount_to_json(held))]), false);
+        if let (Err(_), Some(budget)) = (&recorded, &self.budget) {
+            budget.settle(held, NOTHING);
+        }
+        recorded?;
 
         let mut messages = Vec::new();
         if is_shortening {
@@ -751,6 +899,9 @@ impl<'a> Run<'a> {
         match reply {
             Ok(reply) => {
                 let (used, context) = self.used_by(&reply, held, context, price);
+                if let Some(budget) = &self.budget {
+                    budget.settle(held, used);
+                }
                 if !is_shortening {
                     self.take_reply(reply, used, context)?;
                     return Ok(Turn::Replied);
@@ -770,8 +921,10 @@ impl<'a> Run<'a> {
                 Ok(Turn::Replied)
             }
             Err(error) => {
-                let nothing = Amount { turns: 0, calls: 0, tokens: 0, cost: 0 };
-                let used = if error.may_cost { held } else { nothing };
+                let used = if error.may_cost { held } else { NOTHING };
+                if let Some(budget) = &self.budget {
+                    budget.settle(held, used);
+                }
                 let data = vec![("why", Json::str(&error.message)), ("used", amount_to_json(used))];
                 self.record("fail", Json::object(data), false)?;
                 Ok(Turn::Failed(error))
@@ -803,6 +956,15 @@ impl<'a> Run<'a> {
                 ("stop", Json::Str(stop_to_text(&reply.stop))),
                 ("blocks", blocks_to_json(&reply.blocks)),
                 ("used", amount_to_json(used)),
+                (
+                    "usage",
+                    Json::object(vec![
+                        ("input", Json::from_u64(reply.usage.input)),
+                        ("output", Json::from_u64(reply.usage.output)),
+                        ("cache_read", Json::from_u64(reply.usage.cache_read)),
+                        ("cache_write", Json::from_u64(reply.usage.cache_write)),
+                    ]),
+                ),
                 ("context", Json::from_u64(context)),
                 ("again", Json::Bool(is_again)),
             ]),
@@ -841,8 +1003,13 @@ impl<'a> Run<'a> {
                 }
                 let effect = self.agent.tool(&call.tool).map(|tool| tool.effect).unwrap_or(Effect::Destructive);
                 let nothing = Json::Null;
-                let decision =
+                let mut decision =
                     self.agent.policy.decide(&call.tool, effect, call.input.as_ref().unwrap_or(&nothing), started);
+                for rule in self.agent.rules.iter() {
+                    if let Some(other) = rule(call) {
+                        decision = decision.and(other);
+                    }
+                }
                 (decision.verdict, decision.because)
             }
         };
@@ -1020,6 +1187,8 @@ impl<'a> Run<'a> {
 
 enum Turn {
     Replied,
+    /// Other runs hold what this one needs of the shared budget.
+    Busy,
     NoRoom(&'static str),
     Failed(ModelError),
 }

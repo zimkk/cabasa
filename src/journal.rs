@@ -13,7 +13,7 @@ use crate::sha256::{hex, hmac, sha256};
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
     pub number: u64,
-    /// Seconds since 1970.
+    /// Milliseconds since 1970.
     pub time: u64,
     /// What happened. docs/architecture.md lists the kinds.
     pub kind: String,
@@ -35,7 +35,7 @@ pub struct Journal {
 
 fn now() -> u64 {
     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(since) => since.as_secs(),
+        Ok(since) => since.as_millis() as u64,
         Err(_) => 0,
     }
 }
@@ -155,6 +155,12 @@ impl Journal {
         self.records.push(Record { number: number, time: time, kind: kind.to_string(), data: data, hash: hash });
         Ok(())
     }
+}
+
+/// Where a sub-agent's journal is now, which is beside its caller's, also if both were moved.
+pub fn beside_of(path: &str, child: &str) -> String {
+    let folder = path.rfind('/').map(|at| &path[..at + 1]).unwrap_or("");
+    format!("{}{}", folder, child.rsplit('/').next().unwrap_or(""))
 }
 
 /// Makes a new file's name durable too.

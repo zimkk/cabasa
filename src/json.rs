@@ -76,11 +76,14 @@ impl Json {
         None
     }
 
-    /// A field at a path such as `customer.address.city`.
+    /// A value at a path such as `customer.address.city`, or `args.0` for the first of a list.
     pub fn at(&self, path: &str) -> Option<&Json> {
         let mut value = self;
         for name in path.split('.') {
-            value = value.get(name)?;
+            value = match value {
+                Json::Array(items) => items.get(name.parse::<usize>().ok()?)?,
+                _ => value.get(name)?,
+            };
         }
         Some(value)
     }

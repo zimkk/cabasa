@@ -37,14 +37,17 @@ Each function is also proved never to panic, never to overflow and always to ret
 ## Tested
 
 - **The specifications are the model.** A test compares the code's table of steps with the model's text, all 126 cases, and its meters with the model's formulas for all small numbers and at the edges.
-- **The framework runs in Rattle.** Its full compiler takes all of `src/` but the part that starts programs, and the 45 tests of agents, policies, parsers and the network pass in that build. The tests that start other processes can't run there, since Rattle can't start one.
-- **Real models.** `cargo run --example live` has a Claude model stream, call tools, fit a schema, wait for approval, use a sub-agent, shorten its conversation and stop halfway. Claude Opus 5.6, Sonnet 5.6 and Haiku 5.5 passed on December 27, 2026. Models with the OpenAI format were tried only against servers of our own. It isn't part of `test.sh`, since it costs money.
+- **The framework runs in Rattle.** Its full compiler takes all of `src/` but the part that starts programs, and 56 of the 57 tests of agents, policies, parsers and the network pass in that build. The other one lets a tool panic, which ends the process there. The tests that start other processes can't run there either, since Rattle can't start one.
+- **Real models.** `cargo run --example live` has a Claude model stream, call tools, fit a schema, wait for approval, use a sub-agent, shorten its conversation, stop halfway, correct an answer, look at a picture, read from the cache and search the web. Claude Opus 5.6, Sonnet 5.6 and Haiku 5.5 passed on December 27, 2026. Models with the OpenAI format were tried only against servers of our own. It isn't part of `test.sh`, since it costs money.
 - **The rest of the framework** has tests for approvals in another process, a process killed inside a tool, changed journals, limits within one turn, broken HTTP, wrong certificates, links that lead out of a folder, and MCP servers made with versions 1 and 2 of the official SDK.
 
 ## Not proved
 
 - **The framework around the core.** The loop, the journal, JSON, HTTP and the policy matcher are tested, not proved, also in a Rattle build, which skips proofs for them. What they must get right is to ask the core. Each step goes through one function, [`State::apply`](../src/state.rs), live and on replay, so there is one place to review.
 - **A build with the Rust compiler** uses the core with its contracts removed. The code is the same, but rustc proves nothing about it.
+- **A shared budget** uses the proved ledger, but the lock around it and the waiting are only tested.
+- **Searches by the provider** never reach the policy, since Anthropic does them. Leave `web_search` off where that matters.
+- **A program that `run_command` starts** can do whatever you can. The policy sees its name and arguments, and nothing after that.
 - **OpenSSL, the operating system and your tools** are trusted. A tool that says it only reads and then writes gets past the policy.
 - **Rattle itself** is a research preview. We used a compiler that we built from its source, and trust it and its proof checker.
 

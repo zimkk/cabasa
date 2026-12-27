@@ -43,8 +43,10 @@ A call to an unknown tool, or with input that doesn't fit the tool's schema, is 
 |---|---|
 | `tools` | A name, in which `*` stands for any text |
 | `then` | `allow`, `ask` or `deny` |
-| `when` | Tests by field of the input. All have to hold. A path such as `address.country` goes into objects |
+| `when` | Tests by field of the input. All have to hold. A path such as `address.country` goes into objects, and `args.0` is the first of a list |
 | `because` | Shown to the approver, and told to the model |
+
+[Rules in code](guide.md#rules-in-code) can hold more calls back, but never let one through that the policy doesn't.
 
 ## Tests
 

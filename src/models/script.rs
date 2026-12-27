@@ -35,7 +35,7 @@ impl Script {
         self.then(Ok(Reply {
             blocks: vec![Block::Text(text.to_string())],
             stop: Stop::End,
-            usage: Usage { input: 100, output: 20, cache_read: 0, cache_write: 0 },
+            usage: Usage { input: 100, output: 20, cache_read: 0, cache_write: 0, fees: 0 },
         }))
     }
 
@@ -49,7 +49,7 @@ impl Script {
         self.then(Ok(Reply {
             blocks: blocks,
             stop: Stop::Tools,
-            usage: Usage { input: 100, output: 20, cache_read: 0, cache_write: 0 },
+            usage: Usage { input: 100, output: 20, cache_read: 0, cache_write: 0, fees: 0 },
         }))
     }
 

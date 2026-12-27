@@ -2,6 +2,7 @@
 
 use std::process::ExitCode;
 
+use cabasa::http::{Client, HttpError, Url};
 use cabasa::json::Json;
 use cabasa::{Journal, Stage, review};
 
@@ -14,7 +15,9 @@ cabasa: agents whose limits and approvals hold
   cabasa waiting <journal>              List the calls that wait for a person
   cabasa approve <journal> <call>       Let a call run when the agent resumes
   cabasa reject <journal> <call> [why]  Refuse a call, and tell the model why
+  cabasa trace <journal> [url]          Print the run as an OpenTelemetry trace, or send it to a collector
 
+A collector's URL is such as http://localhost:4318. OTEL_EXPORTER_OTLP_HEADERS adds headers, as in a=b,c=d.
 A journal with a key takes it from CABASA_JOURNAL_KEY. Answers carry the name in CABASA_USER, or else USER.
 ";
 
@@ -81,6 +84,7 @@ fn line(text: &str, longest: usize) -> String {
 }
 
 fn clock(time: u64) -> String {
+    let time = time / 1000;
     format!("{:02}:{:02}:{:02}", time / 3600 % 24, time / 60 % 60, time % 60)
 }
 
@@ -150,7 +154,7 @@ fn describe(kind: &str, data: &Json) -> String {
             }
             out
         }
-        "fail" => line(data.text("why"), 160),
+        "fail" | "correct" => line(data.text("why"), 160),
         "rule" => format!("{} {}: {}", call, data.text("verdict"), line(data.text("because"), 160)),
         "approve" => format!("{} by {}", call, line(data.text("by"), 64)),
         "reject" => format!("{} by {}: {}", call, line(data.text("by"), 64), line(data.text("because"), 160)),
@@ -188,16 +192,12 @@ fn verify(path: &str) -> Result<(), String> {
     // Whoever cuts records off the end leaves a journal that is still right, so the last hash has to be
     // compared with a copy kept elsewhere.
     println!("Last hash: {}", records.last().map(|record| record.hash.as_str()).unwrap_or("none"));
-    let mut folder = "";
-    if let Some(at) = path.rfind('/') {
-        folder = &path[..at + 1];
-    }
     for record in records.iter() {
         let child = record.data.at("journal.path").and_then(|path| path.as_str()).unwrap_or("");
         if child.is_empty() {
             continue;
         }
-        let child = format!("{}{}", folder, child.rsplit('/').next().unwrap_or(""));
+        let child = cabasa::journal::beside_of(path, child);
         let head = record.data.at("journal.head").and_then(|head| head.as_str()).unwrap_or("");
         println!("\nSub-agent of call {}: {}", record.data.text("call"), child);
         match Journal::read(&child, &key())?.last() {
@@ -233,12 +233,38 @@ fn waiting(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn trace(path: &str, url: Option<&str>) -> Result<(), String> {
+    let body = cabasa::trace::otlp(path, &key())?.to_string();
+    let url = match url {
+        Some(url) => url,
+        None => {
+            println!("{}", body);
+            return Ok(());
+        }
+    };
+    let fail = |error: HttpError| error.to_string();
+    let url = Url::parse(&format!("{}/v1/traces", url.trim_end_matches('/'))).map_err(fail)?;
+    let extra = std::env::var("OTEL_EXPORTER_OTLP_HEADERS").unwrap_or(String::new());
+    let mut headers = vec![("Content-Type", "application/json")];
+    headers.extend(extra.split(',').filter_map(|pair| pair.split_once('=')).map(|(name, value)| (name.trim(), value)));
+    let client = Client::new();
+    let mut response = client.request("POST", &url, &headers, &body).map_err(fail)?;
+    if response.status >= 300 {
+        let why = response.body(10_000).unwrap_or(String::new());
+        return Err(format!("the collector answered HTTP {}: {}", response.status, line(&why, 500)));
+    }
+    println!("Sent.");
+    Ok(())
+}
+
 fn run(args: &[&str]) -> Result<(), String> {
     match args {
         ["new", folder] => new(folder),
         ["show", path] => show(path),
         ["verify", path] => verify(path),
         ["waiting", path] => waiting(path),
+        ["trace", path] => trace(path, None),
+        ["trace", path, url] => trace(path, Some(url)),
         ["approve", path, call] => {
             review::approve(path, &key(), call, &user())?;
             println!("Approved {}. It runs when the agent resumes.", call);

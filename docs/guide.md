@@ -22,9 +22,34 @@ let search = Tool::read("search_orders", "Finds orders. Call it before you answe
 - The function gets input that fits the schema. It returns `Ok` with text, or `Err` with a reason that the model can act on.
 - `.field(name, schema, is_required)` takes any JSON Schema for one field, and `.schema(...)` for all of the input. [`schema.rs`](../src/schema.rs) lists the keywords that are checked. Others are ignored.
 - `.repeatable()` says that doing it twice is the same as once. Then a run that crashed inside it repeats it without asking. Use it for calls with an idempotency key.
+- `.seconds(30)` is how long the model waits for the tool. Then it is told so, and the run goes on. Nothing can end your code from outside, so it goes on too, and may still take effect.
 - The model sees at most 100,000 bytes of a result, unless you set `max_tool_output`.
 
-`cabasa::files::tools(folder)` gives `list_files`, `read_file` and `write_file` for one folder.
+### Ready-made tools
+
+- `files::tools(folder)?` gives `list_files`, `find_text`, `read_file`, `edit_file` and `write_file` for one folder. `files::reading(folder)?` gives only the first three, which change nothing.
+- `commands::tool(folder, &["cargo", "git"], 60)?` gives `run_command`, which starts one of these programs with a list of arguments. There is no shell, the program gets none of your secrets from the environment, and it ends after 60 seconds. It asks a person each time. To allow some calls, name the program and its first arguments in the policy, as in `"when": { "program": { "equals": "cargo" }, "args.0": { "one_of": ["check", "test"] } }`. A program can do whatever you can, also outside the folder, so put an agent that works alone into a container. A Rattle build doesn't have this tool.
+- `Anthropic::from_env(...)?.web_search(3)` lets Claude search the web up to three times a request. Anthropic does the searches, for a cent each, so no policy sees them. What they find counts as input, so Cabasa sets 25,000 tokens aside for each search, and a tight limit leaves no room for one.
+
+## Rules in code
+
+```rust
+.rule(|call| {
+    if call.tool == "refund" && is_holiday() { Some(Decision::ask("The shop is closed today.")) } else { None }
+})
+```
+
+For what a policy file can't say. The strictest of the rules and the policy wins, so a rule can hold a call back but never let one through that the policy doesn't. It runs again when a paused run goes on.
+
+## Answers
+
+```rust
+Agent::new(model)
+    .output(schema)                                     // the answer has to be JSON that fits
+    .check(|text| if text.contains("kettle") { Ok(()) } else { Err("Name the product.".to_string()) })
+```
+
+An answer that fails goes back to the model with the reason, twice at most, and then the run stops with that reason. `.corrections(count)` sets another number. Each try is a turn, so it comes out of the limits.
 
 ## Runs
 
@@ -35,6 +60,8 @@ let mut run = agent.start(Journal::create("run.jsonl")?)?;
 let outcome = run.say("Summarize the open orders.")?;
 let outcome = run.say("Now only those from Bern.")?;    // it knows what came before
 ```
+
+To show pictures too: `run.show("What is broken here?", &[Image::read("kettle.jpg")?])`. They stay in the journal.
 
 An `Outcome` has the text, the JSON if you asked for it, what the run used, and one of these:
 
@@ -107,6 +134,16 @@ A limit on money needs the model's price. Cabasa knows those of current Claude m
 
 The provider counts tokens after the fact, so the estimate can be too low. Then the last answer can pass the limit by that difference. The excess is counted, and nothing starts after it. An answer that breaks off counts in full, since nobody knows what it cost. So does one from a server that doesn't say how many tokens it used.
 
+### One budget for many runs
+
+```rust
+let today = Budget::new(Limits::new().turns(10_000).tokens(50_000_000).dollars(25.0));
+let agent = Agent::new(model).budget(&today).build()?;       // and others, with the same budget
+println!("{:?}", today.used());
+```
+
+Each run keeps its own limits, and all of them together keep the budget, by the same proved core. While others hold what a run needs, it waits. Once the budget is used up, runs stop, and go on with `resume` under a new one. A budget counts turns, tokens and money. It lives in one process, so start the next one with what is left.
+
 ## Sub-agents
 
 ```rust
@@ -157,14 +194,23 @@ OpenAi::new("http://localhost:11434/v1", "qwen3", "")          // any server wit
 - For Claude, prompt caching is on. So is the beta that lets another Claude model answer where the first declines, which `.fallbacks(false)` turns off. Then such a turn costs what that model costs, while Cabasa counts the price of the one that you named.
 - Claude Opus 5.6 needs 30 days of data retention at Anthropic. Organizations with zero retention can use `claude-opus-5-5`.
 - The longest answer is 64,000 tokens. Many local servers refuse that, so set `.max_tokens(4_000)` on the agent, and `.shorten_at(...)` too.
+- `Backup::new(first).then(second)` asks the second model when the first fails, and passes the first over for a minute. A limit on money counts the dearer price of the two.
 - OpenAI's own servers want `.limit_field("max_completion_tokens")`.
-- For another provider, implement [`Model`](../src/model.rs), which has three methods.
+- For another provider, implement [`Model`](../src/model.rs), which needs three methods.
 
 `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` and `SSL_CERT_DIR` work as usual. To trust only your own authority, set both of the last two, since each replaces just one of the places where OpenSSL looks.
 
 ## Watch a run
 
 `.on_event(|agent, event| ...)` gets the text as it comes, and each decision, call, result, retry and cost. Forward them to your logs or metrics.
+
+For OpenTelemetry, turn the journal into a trace, after the run or during it:
+
+```sh
+cabasa trace run.jsonl http://localhost:4318      # without a URL it prints the trace
+```
+
+It has a span for each request, tool call, sub-agent and wait for a person, with times, tokens and cost, by the [conventions for generative AI](https://github.com/open-telemetry/semantic-conventions-genai). It has nothing that the user, the model or the tools said. In code, `cabasa::trace::otlp` gives the same as JSON.
 
 ## Test an agent
 
@@ -178,10 +224,32 @@ assert!(outcome.is_done());
 
 The real tools, policy, limits and journal run, and only the model is a script. With `Agent::with(Arc::new(script))` you keep a handle, and `script.seen()` gives what the model was sent.
 
+To compare models or instructions, run the same cases through each and count. That is an ordinary loop:
+
+```rust
+for (question, expected) in cases {
+    let outcome = agent.run(question)?;
+    println!("{} {} ${:.4}", outcome.text.contains(expected), question, outcome.used.cost as f64 / 1e6);
+}
+```
+
+## Fixed workflows
+
+When you know the steps, write them in Rust and use an agent for each one that needs a model. A chain is one `run` after another, a choice is a `match` on `outcome.json`, and steps side by side are threads:
+
+```rust
+let reviews = std::thread::scope(|scope| {
+    let threads: Vec<_> = files.iter().map(|file| scope.spawn(|| reviewer.run(file))).collect();
+    threads.into_iter().map(|thread| thread.join().unwrap()).collect::<Vec<_>>()
+});
+```
+
+There is no graph to learn, and the compiler checks the steps. From async code, call a run with your runtime's way to run blocking code, such as `tokio::task::spawn_blocking`.
+
 ## In production
 
 - **Many runs:** an `Agent` is shared by any number of threads, and each run has its own journal. One thread per run is fine for thousands of runs.
 - **Several machines:** put the journal on a disk that whoever resumes can reach. A lock lets only one process have it open. Network file systems without working locks aren't safe for this.
 - **Secrets:** the journal holds everything that the model and the tools said. Protect and delete it like the data in it.
-- **Tools that hang or panic:** Cabasa has no time limit for a tool, so give yours one. A panic in a tool ends the run like a crash, and the journal shows the call as cut off. Return `Err` instead.
+- **Tools that hang or panic:** give tools that wait for others `.seconds(...)`. A panic in one with that limit is an error for the model. In others, and always in a Rattle build, it ends the run like a crash, and the journal shows the call as cut off. Return `Err` instead.
 - **Untrusted text:** a web page or an email can talk a model into anything. Assume so, and let the policy limit what the tools can do. That is what it is for.

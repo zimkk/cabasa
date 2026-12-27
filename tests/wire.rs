@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use cabasa::http::{Client, HttpError, Url};
 use cabasa::json::Json;
-use cabasa::{Agent, Anthropic, Limits, Mcp, OpenAi, Policy, Status, Tool};
+use cabasa::model::{Model, Usage};
+use cabasa::{Agent, Anthropic, Image, Journal, Limits, Mcp, OpenAi, Policy, Status, Tool};
 
 type Seen = Arc<Mutex<Vec<String>>>;
 
@@ -309,4 +310,92 @@ fn an_answer_that_nobody_wants_is_cut_off() {
     // It may have cost something, so all that was held counts.
     assert!(outcome.used.tokens > 64_000);
     server.join().unwrap();
+}
+
+#[test]
+fn a_web_search_goes_back_unchanged_and_is_paid_for() {
+    let searches = [
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":1000,"output_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"ket"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"tle\"}"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","encrypted_content":"abc"}]}}"#,
+        r#"{"type":"content_block_stop","index":1}"#,
+        r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":"Found."}}"#,
+        r#"{"type":"content_block_stop","index":2}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":100,"server_tool_use":{"web_search_requests":2}}}"#,
+        r#"{"type":"message_stop"}"#,
+    ];
+    let (url, seen) = serve(vec![vec![events(&searches), events(&CLAUDE_SAYS)]]);
+    let model = Anthropic::new("claude-opus-5-6", "key").url(&url).web_search(3);
+    assert_eq!(model.extra(), Usage { input: 75_000, fees: 30_000, ..Usage::default() });
+    let agent = Agent::new(model).tool(weather()).build().unwrap();
+    let mut run = agent.start(Journal::in_memory()).unwrap();
+    let outcome = run.say("Look up kettles").unwrap();
+    assert_eq!(outcome.text, "Found.");
+    // 1,000 tokens at $4 and 100 at $20 a million, and two searches at a cent.
+    assert_eq!(outcome.used.cost, 4_000 + 2_000 + 20_000);
+    run.say("And now?").unwrap();
+    let body = sent(&seen, 1);
+    assert_eq!(body.at("tools.0.type").unwrap().as_str(), Some("web_search_20260318"));
+    assert_eq!(body.at("tools.0.max_uses").unwrap().as_u64(), Some(3));
+    assert_eq!(body.at("tools.1.name").unwrap().as_str(), Some("weather"));
+    let content = body.at("messages.1.content").unwrap();
+    assert_eq!(content.at("0.input.query").unwrap().as_str(), Some("kettle"));
+    assert_eq!(content.at("1.content.0.encrypted_content").unwrap().as_str(), Some("abc"));
+}
+
+#[test]
+fn pictures_go_out_in_each_format() {
+    let picture = Image::new(b"GIF89a").unwrap();
+    let (url, seen) = serve(vec![vec![events(&CLAUDE_SAYS)]]);
+    let agent = Agent::new(Anthropic::new("claude-opus-5-6", "key").url(&url)).build().unwrap();
+    agent.start(Journal::in_memory()).unwrap().show("What is it?", std::slice::from_ref(&picture)).unwrap();
+    let source = sent(&seen, 0).at("messages.0.content.1.source").unwrap().clone();
+    assert_eq!(
+        (source.text("type"), source.text("media_type"), source.text("data")),
+        ("base64", "image/gif", "R0lGODlh")
+    );
+
+    let says = [r#"{"choices":[{"index":0,"delta":{"content":"A cat"},"finish_reason":"stop"}]}"#, "[DONE]"];
+    let (url, seen) = serve(vec![vec![events(&says)]]);
+    let agent = Agent::new(OpenAi::new(&url, "local", "")).build().unwrap();
+    let outcome = agent.start(Journal::in_memory()).unwrap().show("What is it?", &[picture]).unwrap();
+    assert_eq!(outcome.text, "A cat");
+    let content = sent(&seen, 0).at("messages.0.content").unwrap().clone();
+    assert_eq!(content.at("0.text").unwrap().as_str(), Some("What is it?"));
+    assert_eq!(content.at("1.image_url.url").unwrap().as_str(), Some("data:image/gif;base64,R0lGODlh"));
+}
+
+/// Streams that are cut, swapped and garbled, always the same ones. No answer may bring a run down.
+#[test]
+fn noise_from_a_provider_is_an_error_and_no_panic() {
+    let mut state = 7u64;
+    let mut random = |below: usize| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) as usize % below
+    };
+    for round in 0..300 {
+        let mut stream: Vec<String> =
+            CLAUDE_CALLS.iter().chain(CLAUDE_SAYS.iter()).map(|line| line.to_string()).collect();
+        for _ in 0..1 + random(4) {
+            let (at, other) = (random(stream.len()), random(stream.len()));
+            match random(4) {
+                0 => stream.swap(at, other),
+                1 => drop(stream.remove(at)),
+                2 => stream[at] = stream[at].chars().take(random(60)).collect(),
+                _ => stream[at] = stream[at].replace(['0', '1', 't'], ["null", "9e99", "{}", "-1"][random(4)]),
+            }
+        }
+        let lines: Vec<&str> = stream.iter().map(|line| line.as_str()).collect();
+        let is_claude = round % 3 > 0;
+        let (url, _) = serve(vec![vec![events(&lines)]]);
+        let agent = if is_claude {
+            Agent::new(Anthropic::new("claude-opus-5-6", "key").url(&url))
+        } else {
+            Agent::new(OpenAi::new(&url, "local", ""))
+        };
+        agent.retries(0).limits(Limits::new().turns(1)).build().unwrap().run("Hi").unwrap();
+    }
 }

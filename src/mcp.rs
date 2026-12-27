@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::base64::base64;
 use crate::http::{Client, Url};
 use crate::json::Json;
 use crate::sha256::{hex, sha256};
@@ -63,25 +64,6 @@ enum Failure {
     /// The session is over, and the request wasn't done.
     Expired,
     Other(String),
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for group in bytes.chunks(3) {
-        let mut bits: u32 = 0;
-        for i in 0..3 {
-            bits = bits << 8 | (if i < group.len() { group[i] } else { 0 }) as u32;
-        }
-        for i in 0..4 {
-            if i <= group.len() {
-                out.push(LETTERS[(bits >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 /// A value as MCP puts it into a header.

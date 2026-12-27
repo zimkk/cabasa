@@ -63,16 +63,18 @@ fn main() -> Result<(), String> {
 
 | | |
 |---|---|
-| **Models** | Claude, any server with the OpenAI chat format (also local ones), or your own `Model` |
-| **Tools** | Closures with typed fields, checked against a JSON Schema before they run. Tools that only read run in parallel |
+| **Models** | Claude, any server with the OpenAI chat format (also local ones), or your own `Model`. A backup answers when the first is down |
+| **Tools** | Closures with typed fields, checked against a JSON Schema before they run. Tools that only read run in parallel. Ready-made ones for files, for commands and for searching the web |
+| **Pictures** | Show an agent PNG, JPEG, GIF or WebP |
 | **MCP** | Tools of MCP servers, over HTTP or as programs on your machine, for the protocol of 2026-07-28 and the one before it, with pinning against changed tools |
-| **Policies** | Allow, ask or deny by tool and by input, in code or in a [JSON file](docs/policy.md) that a security team can own |
+| **Policies** | Allow, ask or deny by tool and by input, in a [JSON file](docs/policy.md) that a security team can own, with your own rules in code beside it |
 | **Approvals** | At once in the terminal, or days later from another process |
-| **Limits** | Turns, tool calls, tokens and dollars, checked before the money is spent. Sub-agents draw on their caller's |
+| **Limits** | Turns, tool calls, tokens and dollars, checked before the money is spent. Sub-agents draw on their caller's, and many runs can share one budget |
 | **Journal** | Every step in one file, hash-chained, with an optional secret key. A run resumes from it after a crash |
 | **Long runs** | A conversation that gets too long is replaced by the model's own notes. Stop a run at any moment, and go on later |
 | **Sub-agents** | An agent is a tool of another, with its own model, policy and share of the budget |
-| **Structured output** | JSON that fits your schema, or a clear failure |
+| **Checked answers** | JSON that fits your schema, and your own checks. A wrong answer goes back to the model with the reason |
+| **Traces** | A journal turns into an OpenTelemetry trace, at no cost to the run |
 | **Tests** | `Script` stands in for a model, so agents can be tested offline |
 
 There are no dependencies but OpenSSL, no code generation and no runtime. The command line tool is one file of about 450 KB.

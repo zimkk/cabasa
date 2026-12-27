@@ -215,3 +215,48 @@ fn file_tools_stay_in_their_folder() {
     }
     assert!(!top.join("new").exists() && !top.join("gone").exists());
 }
+
+/// Runs one file tool, and gives its answer with whether it is an error.
+fn use_file_tool(folder: &str, name: &str, input: &str) -> (String, bool) {
+    let model = std::sync::Arc::new(cabasa::Script::new().calls(&[("a", name, input)]).says("."));
+    let agent = cabasa::Agent::with(model.clone())
+        .tools(files::tools(folder).unwrap())
+        .policy(Policy::new().allow("*"))
+        .build()
+        .unwrap();
+    agent.run("Go").unwrap();
+    match &model.seen()[1].last().unwrap().blocks[0] {
+        cabasa::model::Block::Answer { content, is_error, .. } => (content.clone(), *is_error),
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn files_are_searched_and_edited() {
+    let top = std::env::temp_dir().join(format!("cabasa-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&top);
+    std::fs::create_dir_all(top.join("in/sub")).unwrap();
+    std::fs::create_dir_all(top.join("in/.git")).unwrap();
+    std::fs::write(top.join("secret"), "kettle").unwrap();
+    std::fs::write(top.join("in/a.txt"), "one\nkettle\ntwo two\n").unwrap();
+    std::fs::write(top.join("in/sub/b.txt"), "a kettle").unwrap();
+    std::fs::write(top.join("in/.git/c"), "kettle").unwrap();
+    std::fs::write(top.join("in/binary"), [0xff, 0xfe, b'k']).unwrap();
+    std::os::unix::fs::symlink(&top, top.join("in/out")).unwrap();
+    let folder = top.join("in").to_str().unwrap().to_string();
+    let go = |name: &str, input: &str| use_file_tool(&folder, name, input);
+
+    let found = go("find_text", r#"{"text":"kettle","path":"."}"#);
+    assert_eq!(found, ("a.txt:2: kettle\nsub/b.txt:1: a kettle".to_string(), false));
+    assert_eq!(go("find_text", r#"{"text":"pan","path":"sub"}"#).0, "nothing found");
+    assert!(go("find_text", r#"{"text":"kettle","path":"out"}"#).1);
+    assert_eq!(go("read_file", r#"{"path":"a.txt","from":2,"lines":1}"#).0, "kettle");
+
+    assert!(go("edit_file", r#"{"path":"a.txt","old":"two","new":"2"}"#).0.contains("2 times"));
+    assert!(go("edit_file", r#"{"path":"a.txt","old":"six","new":"6"}"#).1);
+    assert!(go("edit_file", r#"{"path":"a.txt","old":"","new":"6"}"#).1);
+    assert!(go("edit_file", r#"{"path":"out/secret","old":"kettle","new":"6"}"#).1);
+    assert!(!go("edit_file", r#"{"path":"a.txt","old":"two two","new":"$1 2"}"#).1);
+    assert_eq!(std::fs::read_to_string(top.join("in/a.txt")).unwrap(), "one\nkettle\n$1 2\n");
+    assert_eq!(files::reading(&folder).unwrap().len(), 3);
+}

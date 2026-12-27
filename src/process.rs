@@ -9,13 +9,11 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::commands::PASSED_ON;
 use crate::json::Json;
 
 /// The longest message that a server may send.
 const LIMIT: u64 = 32 * 1024 * 1024;
-
-/// What a server gets of our environment. The rest can hold secrets, such as the key for a model.
-const PASSED_ON: [&str; 8] = ["HOME", "LANG", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER"];
 
 type Waiting = Mutex<HashMap<i64, Sender<Json>>>;
 type Input = Mutex<Option<ChildStdin>>;

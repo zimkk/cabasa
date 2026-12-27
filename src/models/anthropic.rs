@@ -14,7 +14,11 @@ pub struct Anthropic {
     effort: String,
     price: Option<Price>,
     has_fallbacks: bool,
+    searches: u64,
 }
+
+/// $10 for 1,000 searches, in millionths of a dollar for one.
+const SEARCH_FEE: u64 = 10_000;
 
 fn known_price(model: &str) -> Option<Price> {
     // Dollars per million tokens, from Anthropic's price list in December 2026. A cache write costs 1.25
@@ -40,6 +44,7 @@ impl Anthropic {
             effort: String::new(),
             price: known_price(model),
             has_fallbacks: true,
+            searches: 0,
         }
     }
 
@@ -87,6 +92,13 @@ impl Anthropic {
         self
     }
 
+    /// Lets the model search the web, at most so many times in one request. Anthropic does the searches, so no
+    /// policy sees them, and the journal has them only as a part of the answer. Each costs a cent.
+    pub fn web_search(mut self, most: u64) -> Anthropic {
+        self.searches = most;
+        self
+    }
+
     fn body(&self, request: &Request<'_>) -> String {
         let mut out = String::with_capacity(4096);
         out.push_str("{\"model\":");
@@ -111,10 +123,17 @@ impl Anthropic {
             out.push_str(",\"system\":");
             crate::json::write_str(request.system, &mut out);
         }
-        if !request.tools.is_empty() {
+        if self.searches > 0 || !request.tools.is_empty() {
             out.push_str(",\"tools\":[");
+            if self.searches > 0 {
+                // Called directly, since a program that filters results would hide from the journal what was read.
+                out.push_str(&format!(
+                    "{{\"type\":\"web_search_20260318\",\"name\":\"web_search\",\"max_uses\":{},\"allowed_callers\":[\"direct\"]}}",
+                    self.searches
+                ));
+            }
             for (i, tool) in request.tools.iter().enumerate() {
-                if i > 0 {
+                if i > 0 || self.searches > 0 {
                     out.push(',');
                 }
                 out.push_str("{\"name\":");
@@ -175,6 +194,13 @@ fn write_block(block: &Block, out: &mut String) {
             crate::json::write_str(content, out);
             out.push_str(if *is_error { ",\"is_error\":true}" } else { "}" });
         }
+        Block::Image { media, data } => {
+            out.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":");
+            crate::json::write_str(media, out);
+            out.push_str(",\"data\":");
+            crate::json::write_str(data, out);
+            out.push_str("}}");
+        }
         Block::Opaque(json) => json.write(out),
     }
 }
@@ -203,6 +229,16 @@ impl Partial {
                     name: self.start.text("name").to_string(),
                     input: input,
                 }
+            }
+            "server_tool_use" => {
+                let mut json = self.start;
+                if let Ok(input) = Json::parse(&self.text) {
+                    json.set("input", input);
+                }
+                if json.get("input").is_none() {
+                    json.set("input", Json::Object(Vec::new()));
+                }
+                Block::Opaque(json)
             }
             kind => {
                 let field = if kind == "thinking" { "thinking" } else { "text" };
@@ -240,6 +276,9 @@ impl Reading {
             if let Some(value) = usage.get(name).and_then(|value| value.as_u64()) {
                 *slot = value;
             }
+        }
+        if let Some(count) = usage.at("server_tool_use.web_search_requests").and_then(|count| count.as_u64()) {
+            self.usage.fees = count * SEARCH_FEE;
         }
     }
 
@@ -338,6 +377,15 @@ impl Reading {
 impl Model for Anthropic {
     fn name(&self) -> String {
         self.model.clone()
+    }
+
+    fn provider(&self) -> String {
+        "anthropic".to_string()
+    }
+
+    fn extra(&self) -> Usage {
+        // What a search finds counts as input, and only the provider sees how much that is.
+        Usage { input: self.searches * 25_000, fees: self.searches * SEARCH_FEE, ..Usage::default() }
     }
 
     fn price(&self) -> Option<Price> {

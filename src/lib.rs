@@ -3,8 +3,13 @@
 //! The code here is in the common part of Rust and Rattle's Rust dialect, so both compilers can take it.
 
 pub mod agent;
+mod base64;
+pub mod budget;
+#[cfg(feature = "process")]
+pub mod commands;
 pub mod files;
 pub mod http;
+pub mod image;
 pub mod journal;
 pub mod json;
 mod lock;
@@ -21,14 +26,17 @@ pub mod state;
 #[cfg(feature = "tls")]
 mod tls;
 pub mod tool;
+pub mod trace;
 
 pub use agent::{Agent, Answer, Event, Limits, Outcome, Run, Status, Stopper};
+pub use budget::Budget;
 pub use cabasa_kernel::Stage;
+pub use image::Image;
 pub use journal::Journal;
 pub use json::Json;
 pub use mcp::Mcp;
 pub use model::{Model, Price};
-pub use models::{Anthropic, OpenAi, Script};
-pub use policy::Policy;
+pub use models::{Anthropic, Backup, OpenAi, Script};
+pub use policy::{Decision, Policy};
 pub use state::Call;
 pub use tool::{Effect, Tool};

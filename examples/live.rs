@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cabasa::json::Json;
 use cabasa::model::{Model, Price};
-use cabasa::{Agent, Anthropic, Event, Journal, Limits, OpenAi, Policy, Status, Tool};
+use cabasa::{Agent, Anthropic, Event, Image, Journal, Limits, OpenAi, Policy, Status, Tool};
 
 type Check = fn(Arc<dyn Model>) -> Result<Costs, String>;
 
@@ -146,6 +146,57 @@ fn shorten(model: Arc<dyn Model>) -> Result<Costs, String> {
     expect(is_right && count.load(Ordering::SeqCst) > 0, "the notes lost the thread", &outcome)
 }
 
+fn correct(model: Arc<dyn Model>) -> Result<Costs, String> {
+    let agent = agent(model)
+        .check(|text| if text.trim().ends_with("over.") { Ok(()) } else { Err("End with the word: over.".to_string()) })
+        .build()?;
+    let outcome = agent.run("Name one color.")?;
+    expect(outcome.is_done() && outcome.used.turns >= 2, "the check didn't correct it", &outcome)
+}
+
+fn picture(model: Arc<dyn Model>) -> Result<Costs, String> {
+    let flag = Image::new(include_bytes!("flag.png"))?;
+    let agent = agent(model).build()?;
+    let mut run = agent.start(Journal::in_memory())?;
+    let outcome = run.show("Which color is the top half, and which the bottom half?", &[flag])?;
+    let text = outcome.text.to_lowercase();
+    expect(outcome.is_done() && text.contains("red") && text.contains("blue"), "it didn't see the picture", &outcome)
+}
+
+fn cache(model: Arc<dyn Model>) -> Result<Costs, String> {
+    let read = Arc::new(AtomicU64::new(0));
+    let inner = read.clone();
+    let date = Tool::read("date", "Says today's date.").runs(|_| Ok("March 3".to_string()));
+    let agent = agent(model)
+        .instructions(&"Every kettle has a lid, a spout and a handle, and is sold with a guarantee. ".repeat(400))
+        .tool(date)
+        .on_event(move |_, event| {
+            if let Event::Replied { usage, .. } = event {
+                inner.fetch_add(usage.cache_read, Ordering::SeqCst);
+            }
+        })
+        .build()?;
+    let outcome = agent.run("Look up today's date, and tell me.")?;
+    let is_right = outcome.is_done() && read.load(Ordering::SeqCst) > 1_000;
+    expect(is_right, "the second request read nothing from the cache", &outcome)
+}
+
+fn search(name: &str) -> Result<Costs, String> {
+    // What a search finds is held at its most, so this needs more room than the others.
+    let agent = Agent::new(Anthropic::from_env(name)?.web_search(1))
+        .max_tokens(2_000)
+        .limits(limits().dollars(0.40))
+        .build()?;
+    let mut run = agent.start(Journal::in_memory())?;
+    let outcome = run.say("Search the web for the newest stable version of Rust, and name it.")?;
+    if !outcome.is_done() || !outcome.text.contains("1.") {
+        return expect(false, "no answer from the web", &outcome);
+    }
+    // The search has to go back as it came.
+    let outcome = run.say("Thank you. Say the version once more, without a search.")?;
+    expect(outcome.is_done() && outcome.used.cost >= 10_000, "it didn't search, or couldn't go on", &outcome)
+}
+
 fn stop(model: Arc<dyn Model>) -> Result<Costs, String> {
     let agent = agent(model).build()?;
     let mut run = agent.start(Journal::in_memory())?;
@@ -161,9 +212,10 @@ fn stop(model: Arc<dyn Model>) -> Result<Costs, String> {
 }
 
 fn main() -> Result<(), String> {
+    let is_claude = setting("OPENAI_BASE_URL").is_empty();
     let model = model(std::env::args().nth(1))?;
     println!("Cabasa {} with {}\n", env!("CARGO_PKG_VERSION"), model.name());
-    let checks: [(&str, Check); 7] = [
+    let mut checks: Vec<(&str, Check)> = vec![
         ("streams an answer", text),
         ("calls two tools and uses their results", tools),
         ("gives JSON that fits a schema", output),
@@ -171,7 +223,14 @@ fn main() -> Result<(), String> {
         ("hands a question to a sub-agent", helper),
         ("shortens a long conversation and keeps the facts", shorten),
         ("stops in the middle of an answer", stop),
+        ("corrects an answer that fails a check", correct),
+        ("sees a picture", picture),
     ];
+    if is_claude {
+        checks.push(("reads the start of a request from the cache", cache));
+        checks.push(("searches the web, and goes on after it", |model| search(&model.name())));
+    }
+    let count = checks.len();
     let (mut failed, mut cost, mut tokens) = (0, 0, 0);
     for (name, check) in checks {
         match check(model.clone()) {
@@ -187,5 +246,5 @@ fn main() -> Result<(), String> {
         }
     }
     println!("\nAt most {} tokens and ${:.3}.", tokens, cost as f64 / 1_000_000.0);
-    if failed > 0 { Err(format!("{} of {} failed", failed, checks.len())) } else { Ok(()) }
+    if failed > 0 { Err(format!("{} of {} failed", failed, count)) } else { Ok(()) }
 }

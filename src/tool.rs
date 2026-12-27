@@ -53,6 +53,8 @@ pub struct Tool {
     pub(crate) spec: ToolSpec,
     pub(crate) effect: Effect,
     pub(crate) is_repeatable: bool,
+    /// In seconds.
+    pub(crate) longest: Option<u64>,
     pub(crate) work: Work,
 }
 
@@ -68,6 +70,7 @@ impl Tool {
             spec: ToolSpec { name: name.to_string(), description: description.to_string(), schema: schema },
             effect: effect,
             is_repeatable: effect == Effect::Read,
+            longest: None,
             work: Work::Missing,
         }
     }
@@ -91,6 +94,13 @@ impl Tool {
     /// may repeat it without asking anyone.
     pub fn repeatable(mut self) -> Tool {
         self.is_repeatable = true;
+        self
+    }
+
+    /// How long the model waits for this tool. After that it gets an error, and the run goes on. The code itself
+    /// can't be ended from outside, so it goes on too, and may still take effect. The model is told so.
+    pub fn seconds(mut self, longest: u64) -> Tool {
+        self.longest = Some(longest);
         self
     }
 

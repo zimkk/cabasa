@@ -75,3 +75,53 @@ fn a_program_that_knows_only_the_newer_protocol() {
     );
     assert_eq!(Mcp::program("sh", &["-c", &script]).tools().unwrap().len(), 1);
 }
+
+fn command(input: &str, seconds: u64, policy: Policy) -> (Outcome, String) {
+    let folder = std::env::temp_dir().to_str().unwrap().to_string();
+    let tool = cabasa::commands::tool(&folder, &["sh", "echo"], seconds).unwrap();
+    let model = std::sync::Arc::new(Script::new().calls(&[("a", "run_command", input)]).says("Done."));
+    let agent = Agent::with(model.clone()).tool(tool).policy(policy).build().unwrap();
+    let outcome = agent.run("Go").unwrap();
+    let seen = model.seen();
+    (outcome, seen.get(1).map(|messages| format!("{:?}", messages.last().unwrap().blocks)).unwrap_or(String::new()))
+}
+
+#[test]
+fn commands_run_without_a_shell_or_secrets_and_end_in_time() {
+    let all = || Policy::new().allow("*");
+    let (_, answer) = command(r#"{"program":"echo","args":["$HOME; ls"]}"#, 5, all());
+    assert!(answer.contains("$HOME; ls"), "{}", answer);
+    let (_, answer) = command(r#"{"program":"rm","args":[]}"#, 5, all());
+    assert!(answer.contains("is_error: true"), "{}", answer);
+    let script = r#"{"program":"sh","args":["-c","echo ours ${CARGO_MANIFEST_DIR:-unknown}; echo bad >&2; exit 3"]}"#;
+    let (_, answer) = command(script, 5, all());
+    assert!(answer.contains("ours unknown") && answer.contains("bad") && answer.contains("status: 3"), "{}", answer);
+    // More than a pipe holds, on both outputs.
+    let script = r#"{"program":"sh","args":["-c","echo first; head -c 900000 /dev/zero >&2; head -c 900000 /dev/zero; echo last"]}"#;
+    let (_, answer) = command(script, 20, all());
+    assert!(answer.contains("first") && answer.contains("bytes left out") && answer.contains("last"));
+
+    let begun = Instant::now();
+    let (outcome, answer) = command(r#"{"program":"sh","args":["-c","echo begun; exec sleep 60"]}"#, 1, all());
+    assert!(outcome.is_done() && answer.contains("ended after 1 seconds") && answer.contains("begun"), "{}", answer);
+    assert!(begun.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn a_policy_can_look_at_a_commands_arguments() {
+    let policy = || {
+        Policy::parse(
+            r#"{"rules":[{"tools":"run_command","when":{"program":{"one_of":["echo"]},"args.0":{"one_of":["test"]}},"then":"allow"}]}"#,
+        )
+        .unwrap()
+    };
+    assert!(command(r#"{"program":"echo","args":["test"]}"#, 5, policy()).0.is_done());
+    for other in [
+        r#"{"program":"echo","args":["rm"]}"#,
+        r#"{"program":"sh","args":["test"]}"#,
+        r#"{"program":"echo","args":[]}"#,
+    ] {
+        let outcome = command(other, 5, policy()).0;
+        assert!(matches!(outcome.status, cabasa::Status::Paused(_)), "{}", other);
+    }
+}

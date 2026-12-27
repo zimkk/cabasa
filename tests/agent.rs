@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use cabasa::json::Json;
 use cabasa::model::{Block, Message, Model, ModelError, Price, Reply, Request, Stop, Usage};
 use cabasa::state::State;
-use cabasa::{Agent, Answer, Event, Journal, Limits, Outcome, Policy, Script, Status, Tool, review};
+use cabasa::{
+    Agent, Answer, Backup, Budget, Decision, Event, Image, Journal, Limits, Outcome, Policy, Script, Status, Tool,
+    review, trace,
+};
 
 fn folder(name: &str) -> String {
     let path = std::env::temp_dir().join(format!("cabasa-{}-{}", name, std::process::id()));
@@ -311,7 +314,7 @@ fn an_answer_fits_its_schema_or_the_run_says_so() {
     .unwrap();
     let agent = Agent::new(Script::new().says(r#"{"city":"Paris"}"#)).output(schema.clone()).build().unwrap();
     assert_eq!(agent.run("Capital?").unwrap().json.unwrap().text("city"), "Paris");
-    let agent = Agent::new(Script::new().says(r#"{"town":"Paris"}"#)).output(schema).build().unwrap();
+    let agent = Agent::new(Script::new().says(r#"{"town":"Paris"}"#)).output(schema).corrections(0).build().unwrap();
     let outcome = agent.run("Capital?").unwrap();
     assert!(why(&outcome).contains("doesn't fit its schema"));
     assert!(outcome.json.is_none());
@@ -465,7 +468,7 @@ fn builds_refuse_what_can_not_work() {
 
 /// Usage as of a long conversation.
 fn long(text: &str, tokens: u64) -> Result<Reply, ModelError> {
-    let usage = Usage { input: tokens, output: 10, cache_read: 0, cache_write: 0 };
+    let usage = Usage { input: tokens, output: 10, cache_read: 0, cache_write: 0, fees: 0 };
     Ok(Reply { blocks: vec![Block::Text(text.to_string())], stop: Stop::End, usage: usage })
 }
 
@@ -499,7 +502,7 @@ fn notes_after_a_tool_call_leave_no_loose_ends() {
         name: "pay".to_string(),
         input: Json::parse(r#"{"dollars":1}"#).map_err(|_| String::new()),
     };
-    let usage = Usage { input: 9_000, output: 10, cache_read: 0, cache_write: 0 };
+    let usage = Usage { input: 9_000, output: 10, cache_read: 0, cache_write: 0, fees: 0 };
     let model = Arc::new(
         Script::new()
             .then(Ok(Reply { blocks: vec![call], stop: Stop::Tools, usage: usage }))
@@ -595,4 +598,229 @@ fn an_answer_without_a_count_uses_all_that_was_held() {
     let mut run = agent.start(Journal::in_memory()).unwrap();
     assert!(run.say("Hello").unwrap().used.tokens > 1_000);
     assert_eq!(why(&run.say("Hello").unwrap()), "the limit on tokens leaves no room for another turn");
+}
+
+#[test]
+fn a_wrong_answer_goes_back_to_the_model() {
+    let path = format!("{}/run.jsonl", folder("correct"));
+    let schema = Json::parse(r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#).unwrap();
+    let model = Arc::new(
+        Script::new().says("five").says(r#"{"n":5}"#).says(r#"{"n":6}"#).says(r#"{"n":7}"#).says("no").says("no"),
+    );
+    let agent = Agent::with(model.clone())
+        .output(schema)
+        .check(|text| if text.contains('5') { Err("5 is taken.".to_string()) } else { Ok(()) })
+        .build()
+        .unwrap();
+    let mut run = agent.start(Journal::create(&path).unwrap()).unwrap();
+    let outcome = run.say("A number?").unwrap();
+    assert!(outcome.is_done());
+    assert_eq!((outcome.json.unwrap().count("n"), outcome.used.turns), (6, 3));
+    let last = |at: usize| format!("{:?}", model.seen()[at].last().unwrap().blocks);
+    assert!(last(1).contains("isn't JSON"), "{}", last(1));
+    assert!(last(2).contains("5 is taken."), "{}", last(2));
+
+    // A new message has its own corrections, and the journal adds up with them.
+    assert!(run.say("Another?").unwrap().is_done());
+    let outcome = run.say("Another?").unwrap();
+    assert!(matches!(outcome.status, Status::Stopped(_)));
+    drop(run);
+    assert_eq!(State::replay(&Journal::read(&path, "").unwrap()).unwrap().used().turns, 6);
+}
+
+#[test]
+fn a_tool_that_hangs_does_not_hold_up_its_run() {
+    let model = Arc::new(Script::new().calls(&[("a", "slow", "{}")]).says("Never mind."));
+    let slow = Tool::read("slow", "Waits.").seconds(1).runs(|_| {
+        std::thread::sleep(Duration::from_secs(20));
+        Ok("late".to_string())
+    });
+    let begun = Instant::now();
+    let agent = Agent::with(model.clone()).tool(slow).build().unwrap();
+    assert!(agent.run("Go").unwrap().is_done());
+    assert!(begun.elapsed() < Duration::from_secs(10));
+    let answers = answers(&model.seen()[1]);
+    assert!(answers[0].1 && answers[0].0.contains("no answer in 1 seconds"), "{}", answers[0].0);
+}
+
+/// Not in a Rattle build, where a panic ends the process.
+#[test]
+fn a_tool_with_a_time_limit_may_panic() {
+    let model = Arc::new(Script::new().calls(&[("a", "broken", "{}")]).says("Never mind."));
+    let broken = Tool::read("broken", "Breaks.").seconds(9).runs(|_| panic!("on purpose"));
+    assert!(Agent::with(model.clone()).tool(broken).build().unwrap().run("Go").unwrap().is_done());
+    let answers = answers(&model.seen()[1]);
+    assert!(answers[0].1 && answers[0].0.contains("broke off"), "{}", answers[0].0);
+}
+
+#[test]
+fn rules_in_code_only_make_the_policy_stricter() {
+    let try_with = |policy: Policy, dollars: u64| {
+        let (count, pay) = counter();
+        let input = format!(r#"{{"dollars":{}}}"#, dollars);
+        let model = Arc::new(Script::new().calls(&[("a", "pay", &input)]).says("."));
+        let agent = Agent::with(model.clone())
+            .tool(pay)
+            .policy(policy)
+            .rule(|call| {
+                let dollars = call.input.as_ref().map(|input| input.count("dollars")).unwrap_or(0);
+                if dollars > 100 { Some(Decision::deny("The till is closed.")) } else { None }
+            })
+            .rule(|_| Some(Decision::ask("Audit.")))
+            .build()
+            .unwrap();
+        (agent.run("Pay").unwrap(), count.load(Ordering::SeqCst), model)
+    };
+    let (outcome, count, _) = try_with(Policy::new().allow("*"), 10);
+    assert!(matches!(outcome.status, Status::Paused(_)) && count == 0);
+    let (outcome, count, model) = try_with(Policy::new().allow("*"), 101);
+    assert!(outcome.is_done() && count == 0);
+    assert!(answers(&model.seen()[1])[0].0.contains("The till is closed."));
+    // No rule here can lift a denial.
+    let (outcome, count, _) = try_with(Policy::new().deny("*"), 10);
+    assert!(outcome.is_done() && count == 0);
+}
+
+#[test]
+fn a_backup_model_answers_when_the_first_fails() {
+    let failure = |may_cost: bool| {
+        Err(ModelError { message: "down".to_string(), is_temporary: false, wait_seconds: None, may_cost: may_cost })
+    };
+    let cheap = Price { input: 1, output: 9, cache_read: 1, cache_write: 1 };
+    let dear = Price { input: 5, output: 5, cache_read: 0, cache_write: 1 };
+    let model = Backup::new(Script::new().price(cheap).then(failure(false)))
+        .then(Script::new().price(dear).says("a").says("b"));
+    let price = model.price().unwrap();
+    assert_eq!((price.input, price.output, price.cache_read), (5, 9, 1));
+    let agent = Agent::new(model).build().unwrap();
+    let mut run = agent.start(Journal::in_memory()).unwrap();
+    assert_eq!(run.say("Hi").unwrap().text, "a");
+    assert_eq!(run.say("Hi").unwrap().text, "b", "the first is passed over");
+
+    // One that may have cost something is counted, and the next model gets a turn of its own.
+    let agent =
+        Agent::new(Backup::new(Script::new().then(failure(true))).then(Script::new().says("c"))).build().unwrap();
+    let outcome = agent.run("Hi").unwrap();
+    assert_eq!((outcome.text.as_str(), outcome.used.turns), ("c", 2));
+
+    let agent = Agent::new(Backup::new(Script::new()).then(Script::new())).build().unwrap();
+    assert!(why(&agent.run("Hi").unwrap()).contains("the script is over"));
+}
+
+/// Takes a while to answer, with a fixed use.
+struct Slow;
+
+impl Model for Slow {
+    fn name(&self) -> String {
+        "slow".to_string()
+    }
+
+    fn price(&self) -> Option<Price> {
+        Some(Price { input: 1_000_000, output: 1_000_000, cache_read: 0, cache_write: 0 })
+    }
+
+    fn send(&self, _: &Request<'_>, _: &mut dyn FnMut(&str) -> bool) -> Result<Reply, ModelError> {
+        std::thread::sleep(Duration::from_millis(30));
+        Ok(Reply {
+            blocks: vec![Block::Text("ok".to_string())],
+            stop: Stop::End,
+            usage: Usage { input: 50, output: 50, ..Usage::default() },
+        })
+    }
+}
+
+#[test]
+fn runs_share_a_budget() {
+    // Each request holds about 1,000 and uses 100, so few fit at once, but all ten fit one after the other.
+    let budget = Budget::new(Limits::new().turns(100).dollars(0.0025));
+    let agent = Arc::new(Agent::new(Slow).max_tokens(1_000).budget(&budget).build().unwrap());
+    let threads: Vec<_> = (0..10)
+        .map(|_| {
+            let agent = agent.clone();
+            std::thread::spawn(move || agent.run("Hi").unwrap().is_done())
+        })
+        .collect();
+    assert!(threads.into_iter().all(|thread| thread.join().unwrap()));
+    assert_eq!((budget.used().cost, budget.used().turns, budget.left().cost), (1_000, 10, 1_500));
+
+    // Then nothing passes it, whatever the runs' own limits are. A sub-agent draws on it too.
+    let helper = Agent::new(Slow).max_tokens(1_000).build().unwrap();
+    let calls = Script::new().price(Price { input: 1, output: 1, cache_read: 0, cache_write: 0 });
+    let lead = Agent::new(calls.calls(&[("a", "help", r#"{"task":"x"}"#)]).says("."))
+        .tool(Tool::agent("help", "Helps.", helper, Limits::new()))
+        .budget(&budget)
+        .build()
+        .unwrap();
+    assert!(lead.run("Go").unwrap().is_done());
+    assert_eq!(budget.used().turns, 13);
+    let mut stopped = String::new();
+    for _ in 0..40 {
+        let outcome = agent.run("Hi").unwrap();
+        if !outcome.is_done() {
+            stopped = why(&outcome);
+            break;
+        }
+    }
+    assert!(stopped.contains("the shared budget"), "{}", stopped);
+    assert!(budget.used().cost <= 2_500);
+
+    // A budget in money needs prices, like a limit.
+    assert!(Agent::new(Script::new()).budget(&budget).build().is_err());
+}
+
+#[test]
+fn pictures_are_part_of_the_conversation() {
+    let path = format!("{}/run.jsonl", folder("picture"));
+    let picture = Image::new(b"\x89PNG\r\n\x1a\nrest").unwrap();
+    let model = Arc::new(Script::new().says("A cat.").says("Yes."));
+    let agent = Agent::with(model.clone()).build().unwrap();
+    agent.start(Journal::create(&path).unwrap()).unwrap().show("What is it?", &[picture]).unwrap();
+    agent.start(Journal::open(&path).unwrap()).unwrap().say("Sure?").unwrap();
+    let blocks = &model.seen()[1][0].blocks;
+    assert_eq!(blocks[1], Block::Image { media: "image/png".to_string(), data: "iVBORw0KGgpyZXN0".to_string() });
+    assert!(Image::new(b"<svg></svg>").is_err());
+}
+
+#[test]
+fn a_journal_makes_a_trace() {
+    let path = format!("{}/run.jsonl", folder("trace"));
+    let (_, pay) = counter();
+    let helper = Agent::new(Script::new().calls(&[("a", "pay", r#"{"dollars":1}"#)]).says("Paid."))
+        .name("helper")
+        .tool(pay)
+        .approver(|_| Answer::Approve("dana".to_string()))
+        .build()
+        .unwrap();
+    let agent = Agent::new(Script::new().calls(&[("a", "help", r#"{"task":"secret task"}"#)]).says("Done."))
+        .name("lead")
+        .tool(Tool::agent("help", "Helps.", helper, Limits::new()))
+        .build()
+        .unwrap();
+    agent.start(Journal::create(&path).unwrap()).unwrap().say("Go").unwrap();
+    let body = trace::otlp(&path, "").unwrap();
+    let spans = body.at("resourceSpans.0.scopeSpans.0.spans").unwrap().as_array().unwrap();
+    let names: Vec<&str> = spans.iter().map(|span| span.text("name")).collect();
+    assert_eq!(
+        names,
+        [
+            "invoke_agent lead",
+            "chat script",
+            "execute_tool help",
+            "invoke_agent helper",
+            "chat script",
+            "wait_for_person",
+            "execute_tool pay",
+            "chat script",
+            "chat script"
+        ]
+    );
+    // One trace, whose parts hang together.
+    assert!(spans.iter().all(|span| span.text("traceId") == spans[0].text("traceId")));
+    assert_eq!(spans[0].text("traceId").len(), 32);
+    assert_eq!(spans[3].text("parentSpanId"), spans[2].text("spanId"));
+    assert_eq!(spans[6].text("parentSpanId"), spans[3].text("spanId"));
+    let start: u64 = spans[0].text("startTimeUnixNano").parse().unwrap();
+    assert!(start > 1_700_000_000_000_000_000);
+    let text = body.to_string();
+    assert!(text.contains("gen_ai.usage.input_tokens") && !text.contains("secret task"));
 }

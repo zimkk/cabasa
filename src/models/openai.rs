@@ -53,6 +53,7 @@ impl OpenAi {
         }
         for message in request.messages.iter() {
             let mut text = String::new();
+            let mut images = Vec::new();
             let mut calls = Vec::new();
             for block in message.blocks.iter() {
                 match block {
@@ -77,14 +78,27 @@ impl OpenAi {
                             ("content", Json::Str(content)),
                         ]));
                     }
+                    Block::Image { media, data } => {
+                        let url = Json::Str(format!("data:{};base64,{}", media, data));
+                        images.push(Json::object(vec![
+                            ("type", Json::str("image_url")),
+                            ("image_url", Json::object(vec![("url", url)])),
+                        ]));
+                    }
                     Block::Opaque(_) => {}
                 }
             }
-            if text.is_empty() && calls.is_empty() {
+            if text.is_empty() && calls.is_empty() && images.is_empty() {
                 continue;
             }
             let role = if message.role == Role::User { "user" } else { "assistant" };
-            let mut fields = vec![("role", Json::str(role)), ("content", Json::Str(text))];
+            let content = if images.is_empty() {
+                Json::Str(text)
+            } else {
+                images.insert(0, Json::object(vec![("type", Json::str("text")), ("text", Json::Str(text))]));
+                Json::Array(images)
+            };
+            let mut fields = vec![("role", Json::str(role)), ("content", content)];
             if !calls.is_empty() {
                 fields.push(("tool_calls", Json::Array(calls)));
             }
@@ -196,6 +210,10 @@ impl Reading {
 impl Model for OpenAi {
     fn name(&self) -> String {
         self.model.clone()
+    }
+
+    fn provider(&self) -> String {
+        if self.url.contains("//api.openai.com") { "openai" } else { "openai_compatible" }.to_string()
     }
 
     fn price(&self) -> Option<Price> {

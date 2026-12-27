@@ -6,14 +6,10 @@ use cabasa::{Agent, Anthropic, Journal, Json, Limits, Tool, files};
 
 fn main() -> Result<(), String> {
     let folder = std::env::args().nth(1).ok_or("give a folder".to_string())?;
-    // Of the file tools it gets those that only read.
-    let mut reading = files::tools(&folder)?;
-    reading.retain(|tool| tool.name() != "write_file");
-
     let reader = Agent::new(Anthropic::from_env("claude-haiku-5-5")?)
         .name("reader")
         .instructions("Read what the task names, and give the facts with the file that each comes from.")
-        .tools(reading)
+        .tools(files::reading(&folder)?)
         .build()?;
     let critic = Agent::new(Anthropic::from_env("claude-opus-5-6")?)
         .name("critic")

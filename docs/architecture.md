@@ -19,6 +19,8 @@
 | [`journal.rs`](../src/journal.rs) | Writes, checks and locks the record |
 | [`policy.rs`](../src/policy.rs), [`schema.rs`](../src/schema.rs) | Judge a call |
 | [`models/`](../src/models) | Translate for each provider |
+| [`budget.rs`](../src/budget.rs) | One ledger of the kernel for many runs |
+| [`trace.rs`](../src/trace.rs) | Turns a journal into an OpenTelemetry trace |
 | [`mcp.rs`](../src/mcp.rs), [`process.rs`](../src/process.rs) | Tools of MCP servers, and those of them that are programs |
 | [`http.rs`](../src/http.rs), [`tls.rs`](../src/tls.rs) | The network. `tls.rs` has the only `unsafe` code |
 
@@ -43,7 +45,7 @@ proposed --allow--> cleared --start--> started --finish--> finished
 
 ## The journal's format
 
-Each line is an object with `number`, `time` (seconds since 1970), `kind`, `data` and `hash`. The hash is SHA-256, or HMAC-SHA-256 with a key, of the previous hash, a line feed, and the text of the line between its first brace and `,"hash"`.
+Each line is an object with `number`, `time` (milliseconds since 1970), `kind`, `data` and `hash`. The hash is SHA-256, or HMAC-SHA-256 with a key, of the previous hash, a line feed, and the text of the line between its first brace and `,"hash"`.
 
 | Kind | When |
 |---|---|
@@ -51,7 +53,8 @@ Each line is an object with `number`, `time` (seconds since 1970), `kind`, `data
 | `user` | Someone gave it something to do |
 | `turn`, then `reply` or `fail` | A request to the model. `turn` has what was held, and the others what was used |
 | `turn`, then `shorten` or `fail` | A request for notes. `shorten` has them, and they replace the conversation |
-| `rule` | The policy decided on a call |
+| `correct` | The answer didn't pass its checks, and the model was told why |
+| `rule` | The policy and your rules decided on a call |
 | `approve`, `reject` | A person did, or a limit had no room |
 | `begin`, then `finish` | A tool ran |
 | `lose`, `repeat` | A crash cut a call off, and it may run again without asking |

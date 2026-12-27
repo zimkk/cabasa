@@ -61,6 +61,8 @@ pub struct State {
     /// Why the last answer ended.
     pub stop: Stop,
     pub(crate) pending_turn: Option<Amount>,
+    /// How often the answer to the last message was sent back.
+    pub(crate) corrections: u32,
     pub(crate) started: Vec<(String, u64)>,
     /// The tokens of the first `known_messages` messages, as the provider last counted them.
     pub(crate) known_tokens: u64,
@@ -103,6 +105,7 @@ pub(crate) fn blocks_to_json(blocks: &[Block]) -> Json {
                 ("content", Json::str(content)),
                 ("is_error", Json::Bool(*is_error)),
             ]),
+            Block::Image { media, data } => Json::object(vec![("image", Json::str(media)), ("data", Json::str(data))]),
             Block::Opaque(json) => Json::object(vec![("opaque", json.clone())]),
         });
     }
@@ -163,6 +166,7 @@ impl State {
             wants_model: false,
             stop: Stop::End,
             pending_turn: None,
+            corrections: 0,
             started: Vec::new(),
             known_tokens: 0,
             known_messages: 0,
@@ -239,8 +243,18 @@ impl State {
                 if self.pending_turn.is_some() || !self.calls.is_empty() {
                     return Err("the run is in the middle of a turn".to_string());
                 }
-                self.messages.push(Message::user(data.text("text")));
+                let mut message = Message::user(data.text("text"));
+                if let Some(Json::Array(images)) = data.get("images") {
+                    for image in images.iter() {
+                        message.blocks.push(Block::Image {
+                            media: image.text("image").to_string(),
+                            data: image.text("data").to_string(),
+                        });
+                    }
+                }
+                self.messages.push(message);
                 self.wants_model = true;
+                self.corrections = 0;
             }
             "turn" => {
                 if self.pending_turn.is_some() || !self.calls.is_empty() || !self.wants_model {
@@ -311,12 +325,24 @@ impl State {
                     text
                 )));
                 if let Some(last) = last {
-                    if last.blocks.iter().all(|block| matches!(block, Block::Text(_))) && last.role == Role::User {
+                    if last.blocks.iter().all(|block| matches!(block, Block::Text(_) | Block::Image { .. }))
+                        && last.role == Role::User
+                    {
                         self.messages.push(last);
                     }
                 }
                 self.known_tokens = 0;
                 self.known_messages = 0;
+            }
+            "correct" => {
+                if self.pending_turn.is_some() || !self.calls.is_empty() || self.wants_model {
+                    return Err("there is no answer to correct".to_string());
+                }
+                let text =
+                    format!("That answer can't be used: {}\nGive the whole answer again, corrected.", data.text("why"));
+                self.messages.push(Message::user(&text));
+                self.wants_model = true;
+                self.corrections += 1;
             }
             "rule" => {
                 self.step(data, Step::Rule(verdict(data.text("verdict"))))?;
@@ -382,12 +408,7 @@ impl State {
 
     /// All that was used so far.
     pub fn used(&self) -> Amount {
-        Amount {
-            turns: self.ledger.turns.spent.saturating_add(self.ledger.turns.over),
-            calls: self.ledger.calls.spent.saturating_add(self.ledger.calls.over),
-            tokens: self.ledger.tokens.spent.saturating_add(self.ledger.tokens.over),
-            cost: self.ledger.cost.spent.saturating_add(self.ledger.cost.over),
-        }
+        used_of(&self.ledger)
     }
 
     /// The text of the last answer.
@@ -396,6 +417,15 @@ impl State {
             Some(message) if message.role == Role::Assistant => text_of(&message.blocks),
             _ => String::new(),
         }
+    }
+}
+
+pub(crate) fn used_of(ledger: &Ledger) -> Amount {
+    Amount {
+        turns: ledger.turns.spent.saturating_add(ledger.turns.over),
+        calls: ledger.calls.spent.saturating_add(ledger.calls.over),
+        tokens: ledger.tokens.spent.saturating_add(ledger.tokens.over),
+        cost: ledger.cost.spent.saturating_add(ledger.cost.over),
     }
 }
 

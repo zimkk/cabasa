@@ -20,6 +20,11 @@ pub enum Block {
         content: String,
         is_error: bool,
     },
+    /// A picture. `data` is in base64, and `media` says what it is, such as `image/png`.
+    Image {
+        media: String,
+        data: String,
+    },
     /// Something that only the provider understands, such as reasoning. It goes back unchanged.
     Opaque(Json),
 }
@@ -75,6 +80,8 @@ pub struct Usage {
     pub cache_read: u64,
     /// Tokens read and also put into the cache.
     pub cache_write: u64,
+    /// What the provider charges beside the tokens, as for searches, in millionths of a dollar.
+    pub fees: u64,
 }
 
 impl Usage {
@@ -145,7 +152,7 @@ impl Price {
             + usage.output as u128 * self.output as u128
             + usage.cache_read as u128 * self.cache_read as u128
             + usage.cache_write as u128 * self.cache_write as u128;
-        let cost = total.div_ceil(1_000_000);
+        let cost = total.div_ceil(1_000_000) + usage.fees as u128;
         if cost > u64::MAX as u128 { u64::MAX } else { cost as u64 }
     }
 }
@@ -155,8 +162,18 @@ pub trait Model: Send + Sync {
     /// For the journal and messages.
     fn name(&self) -> String;
 
+    /// Who serves it, for traces, such as `anthropic`.
+    fn provider(&self) -> String {
+        "unknown".to_string()
+    }
+
     /// Needed only for an agent with a limit on cost.
     fn price(&self) -> Option<Price>;
+
+    /// The most that the provider's own tools can add to one request, such as searches. It is held beforehand.
+    fn extra(&self) -> Usage {
+        Usage::default()
+    }
 
     /// Sends one request, and calls `on_text` with the answer's text as it comes. Call it with empty text for
     /// any other sign of life. Once it gives `false`, nobody wants the answer, so close the connection and give
