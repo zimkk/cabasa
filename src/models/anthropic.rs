@@ -15,19 +15,22 @@ pub struct Anthropic {
     price: Option<Price>,
     has_fallbacks: bool,
     searches: u64,
+    is_fast: bool,
+    is_cached_long: bool,
 }
 
 /// $10 for 1,000 searches, in millionths of a dollar for one.
 const SEARCH_FEE: u64 = 10_000;
 
-fn known_price(model: &str) -> Option<Price> {
+fn known_price(model: &str, context: u64) -> Option<Price> {
     // Dollars per million tokens, from Anthropic's price list in December 2026. A cache write costs 1.25
-    // times the input. Haiku's are those for prompts over 100,000 tokens, so its cost is never too low.
+    // times the input, or twice that much if it is kept for an hour.
     let (input, output, cache_read) = match model {
         "claude-fable-5-2" => (8_000_000, 40_000_000, 200_000),
         "claude-opus-5-6" | "claude-opus-5-5" => (4_000_000, 20_000_000, 200_000),
         "claude-sonnet-5-6" | "claude-sonnet-5-5" => (2_000_000, 10_000_000, 100_000),
-        "claude-haiku-5-5" => (500_000, 2_500_000, 500_000),
+        "claude-haiku-5-5" if context > 100_000 => (500_000, 2_500_000, 50_000),
+        "claude-haiku-5-5" => (100_000, 500_000, 10_000),
         _ => return None,
     };
     Some(Price { input: input, output: output, cache_read: cache_read, cache_write: input / 4 * 5 })
@@ -42,7 +45,9 @@ impl Anthropic {
             key: key.to_string(),
             model: model.to_string(),
             effort: String::new(),
-            price: known_price(model),
+            price: None,
+            is_fast: false,
+            is_cached_long: false,
             has_fallbacks: true,
             searches: 0,
         }
@@ -92,6 +97,21 @@ impl Anthropic {
         self
     }
 
+    /// Fast mode: up to 2.5 times as many tokens a second, for twice the price. Only some models have it, such as
+    /// `claude-opus-5-6`, and others refuse the request.
+    pub fn fast(mut self) -> Anthropic {
+        self.is_fast = true;
+        self
+    }
+
+    /// Keeps what was read in the provider's cache for an hour after each request, and not for five minutes. That
+    /// costs twice the input's price to write, and not 1.25 times. It pays off where people often answer later than
+    /// five minutes.
+    pub fn cache_for_an_hour(mut self) -> Anthropic {
+        self.is_cached_long = true;
+        self
+    }
+
     /// Lets the model search the web, at most so many times in one request. Anthropic does the searches, so no
     /// policy sees them, and the journal has them only as a part of the answer. Each costs a cent.
     pub fn web_search(mut self, most: u64) -> Anthropic {
@@ -104,7 +124,17 @@ impl Anthropic {
         out.push_str("{\"model\":");
         crate::json::write_str(&self.model, &mut out);
         out.push_str(&format!(",\"max_tokens\":{},\"stream\":true", request.max_tokens));
-        out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}");
+        // Two places are marked for the cache. This one moves along with the conversation, so that each request reads
+        // the one before from the cache. The other is after the tools and instructions, which all runs share.
+        let mark = if self.is_cached_long {
+            ",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}"
+        } else {
+            ",\"cache_control\":{\"type\":\"ephemeral\"}"
+        };
+        out.push_str(mark);
+        if self.is_fast {
+            out.push_str(",\"speed\":\"fast\"");
+        }
         if self.has_fallbacks {
             out.push_str(",\"fallbacks\":\"default\"");
         }
@@ -120,8 +150,10 @@ impl Anthropic {
             Json::object(output).write(&mut out);
         }
         if !request.system.is_empty() {
-            out.push_str(",\"system\":");
+            out.push_str(",\"system\":[{\"type\":\"text\",\"text\":");
             crate::json::write_str(request.system, &mut out);
+            out.push_str(mark);
+            out.push_str("}]");
         }
         if self.searches > 0 || !request.tools.is_empty() {
             out.push_str(",\"tools\":[");
@@ -142,6 +174,9 @@ impl Anthropic {
                 crate::json::write_str(&tool.description, &mut out);
                 out.push_str(",\"eager_input_streaming\":true,\"input_schema\":");
                 tool.schema.write(&mut out);
+                if request.system.is_empty() && i + 1 == request.tools.len() {
+                    out.push_str(mark);
+                }
                 out.push('}');
             }
             out.push(']');
@@ -388,8 +423,23 @@ impl Model for Anthropic {
         Usage { input: self.searches * 25_000, fees: self.searches * SEARCH_FEE, ..Usage::default() }
     }
 
-    fn price(&self) -> Option<Price> {
-        self.price
+    fn price(&self, context: u64) -> Option<Price> {
+        if self.price.is_some() {
+            return self.price;
+        }
+        let mut price = known_price(&self.model, context)?;
+        if self.is_cached_long {
+            price.cache_write = 2 * price.input;
+        }
+        if self.is_fast {
+            price = Price {
+                input: 2 * price.input,
+                output: 2 * price.output,
+                cache_read: 2 * price.cache_read,
+                cache_write: 2 * price.cache_write,
+            };
+        }
+        Some(price)
     }
 
     fn send(&self, request: &Request<'_>, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Reply, ModelError> {

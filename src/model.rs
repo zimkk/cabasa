@@ -167,8 +167,8 @@ pub trait Model: Send + Sync {
         "unknown".to_string()
     }
 
-    /// Needed only for an agent with a limit on cost.
-    fn price(&self) -> Option<Price>;
+    /// What a request costs that reads so many tokens. Needed only for an agent with a limit on cost.
+    fn price(&self, context: u64) -> Option<Price>;
 
     /// The most that the provider's own tools can add to one request, such as searches. It is held beforehand.
     fn extra(&self) -> Usage {

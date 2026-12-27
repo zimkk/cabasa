@@ -64,7 +64,7 @@ impl Model for Script {
         "script".to_string()
     }
 
-    fn price(&self) -> Option<Price> {
+    fn price(&self, _: u64) -> Option<Price> {
         self.price
     }
 

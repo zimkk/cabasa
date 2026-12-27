@@ -216,7 +216,7 @@ impl Model for OpenAi {
         if self.url.contains("//api.openai.com") { "openai" } else { "openai_compatible" }.to_string()
     }
 
-    fn price(&self) -> Option<Price> {
+    fn price(&self, _: u64) -> Option<Price> {
         self.price
     }
 

@@ -256,7 +256,7 @@ impl Agent {
 
     /// A model without a price, here or in a sub-agent. No limit on cost can hold for it.
     fn unpriced(&self) -> Option<String> {
-        if self.model.price().is_none() {
+        if self.model.price(0).is_none() {
             return Some(self.model.name());
         }
         self.unpriced_below()
@@ -847,9 +847,9 @@ impl<'a> Run<'a> {
     /// Asks the model for its next answer, or for notes to replace the conversation.
     fn turn(&mut self, is_shortening: bool, begun: Instant) -> Result<Turn, String> {
         let agent = self.agent;
-        let price = agent.model.price();
         let extra = agent.model.extra();
         let context = self.context_size() + extra.input + if is_shortening { SHORTEN.len() as u64 } else { 0 };
+        let price = agent.model.price(context);
         let mut held = match room(self.state.ledger.left(), context, extra.fees, price, agent.max_tokens) {
             Ok(held) => held,
             Err(what) => return Ok(Turn::NoRoom(what)),
@@ -899,7 +899,7 @@ impl<'a> Run<'a> {
         });
         match reply {
             Ok(reply) => {
-                let (used, context) = self.used_by(&reply, held, context, price);
+                let (used, context) = self.used_by(&reply, held, context);
                 if let Some(budget) = &self.budget {
                     budget.settle(held, used);
                 }
@@ -934,13 +934,15 @@ impl<'a> Run<'a> {
     }
 
     /// What an answer used, and how long the conversation is with it.
-    fn used_by(&self, reply: &Reply, held: Amount, context: u64, price: Option<Price>) -> (Amount, u64) {
+    fn used_by(&self, reply: &Reply, held: Amount, context: u64) -> (Amount, u64) {
         if reply.usage.total() == 0 {
             // The server didn't say. So all that was held counts, or no limit would hold.
             let answer = Message { role: Role::Assistant, blocks: reply.blocks.clone() };
             return (held, context + size_of(&answer).div_ceil(2));
         }
-        let cost = match price {
+        // The price can depend on the length, and only now is that known for sure.
+        let read = reply.usage.input + reply.usage.cache_read + reply.usage.cache_write;
+        let cost = match self.agent.model.price(read) {
             Some(price) => price.of(&reply.usage),
             None => 0,
         };

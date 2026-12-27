@@ -527,7 +527,7 @@ impl Model for Endless {
         "endless".to_string()
     }
 
-    fn price(&self) -> Option<Price> {
+    fn price(&self, _: u64) -> Option<Price> {
         None
     }
 
@@ -690,7 +690,7 @@ fn a_backup_model_answers_when_the_first_fails() {
     let dear = Price { input: 5, output: 5, cache_read: 0, cache_write: 1 };
     let model = Backup::new(Script::new().price(cheap).then(failure(false)))
         .then(Script::new().price(dear).says("a").says("b"));
-    let price = model.price().unwrap();
+    let price = model.price(0).unwrap();
     assert_eq!((price.input, price.output, price.cache_read), (5, 9, 1));
     let agent = Agent::new(model).build().unwrap();
     let mut run = agent.start(Journal::in_memory()).unwrap();
@@ -715,7 +715,7 @@ impl Model for Slow {
         "slow".to_string()
     }
 
-    fn price(&self) -> Option<Price> {
+    fn price(&self, _: u64) -> Option<Price> {
         Some(Price { input: 1_000_000, output: 1_000_000, cache_read: 0, cache_write: 0 })
     }
 

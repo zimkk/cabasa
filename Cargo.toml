@@ -38,6 +38,10 @@ path = "bench/mock.rs"
 name = "bench_agent"
 path = "bench/agent.rs"
 
+[[example]]
+name = "bench_live"
+path = "bench/live/agent.rs"
+
 [workspace.lints.clippy]
 # The style is that of the common part of Rust and Rattle's dialect, where the longer form is the safe one.
 collapsible_if = "allow"

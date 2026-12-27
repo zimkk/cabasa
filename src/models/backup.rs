@@ -61,10 +61,10 @@ impl Model for Backup {
         self.models[0].provider()
     }
 
-    fn price(&self) -> Option<Price> {
+    fn price(&self, context: u64) -> Option<Price> {
         let mut most = Price { input: 0, output: 0, cache_read: 0, cache_write: 0 };
         for model in self.models.iter() {
-            let price = model.price()?;
+            let price = model.price(context)?;
             most = Price {
                 input: most.input.max(price.input),
                 output: most.output.max(price.output),
