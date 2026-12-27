@@ -18,6 +18,7 @@ pub enum Effect {
 }
 
 impl Effect {
+    /// As a policy file spells it.
     pub fn name(self) -> &'static str {
         match self {
             Effect::Read => "read",
@@ -27,6 +28,7 @@ impl Effect {
     }
 }
 
+/// What a tool does with its input.
 pub type Function = dyn Fn(&Json) -> Result<String, String> + Send + Sync;
 
 #[derive(Clone)]
@@ -70,14 +72,17 @@ impl Tool {
         }
     }
 
+    /// A tool that changes nothing. It runs without asking, unless the policy says otherwise.
     pub fn read(name: &str, description: &str) -> Tool {
         Tool::new(name, description, Effect::Read)
     }
 
+    /// A tool that changes something. A person has to allow each call, unless the policy does.
     pub fn write(name: &str, description: &str) -> Tool {
         Tool::new(name, description, Effect::Write)
     }
 
+    /// A tool that changes something for good. By default it is like `write`, and a policy can tell them apart.
     pub fn destructive(name: &str, description: &str) -> Tool {
         Tool::new(name, description, Effect::Destructive)
     }
@@ -111,22 +116,27 @@ impl Tool {
         self.field(name, schema, true)
     }
 
+    /// Adds a field for text.
     pub fn text(self, name: &str, description: &str) -> Tool {
         self.simple(name, "string", description)
     }
 
+    /// Adds a field for a whole number.
     pub fn integer(self, name: &str, description: &str) -> Tool {
         self.simple(name, "integer", description)
     }
 
+    /// Adds a field for a number.
     pub fn number(self, name: &str, description: &str) -> Tool {
         self.simple(name, "number", description)
     }
 
+    /// Adds a field for true or false.
     pub fn boolean(self, name: &str, description: &str) -> Tool {
         self.simple(name, "boolean", description)
     }
 
+    /// Adds a field for one of these texts.
     pub fn choice(self, name: &str, description: &str, choices: &[&str]) -> Tool {
         let mut all = Vec::new();
         for choice in choices.iter() {
@@ -178,6 +188,7 @@ impl Tool {
         tool
     }
 
+    /// As the model sees it.
     pub fn name(&self) -> &str {
         &self.spec.name
     }

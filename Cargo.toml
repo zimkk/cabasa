@@ -9,9 +9,11 @@ license = "Apache-2.0"
 description = "An agent framework with a machine-checked safety core, for Rattle and Rust"
 
 [features]
-default = ["tls"]
+default = ["tls", "process"]
 # HTTPS through the system's OpenSSL 3.
 tls = []
+# MCP servers that are programs on this machine. Rattle can't start those, so its build leaves this off.
+process = []
 
 [dependencies]
 cabasa-kernel = { path = "kernel" }

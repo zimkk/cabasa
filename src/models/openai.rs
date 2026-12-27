@@ -1,10 +1,11 @@
 //! Any server with an OpenAI-style `/chat/completions`, such as vLLM, Ollama or llama.cpp.
 
-use super::{LIMIT, failed, refused, strange};
+use super::{LIMIT, failed, go_on, refused, strange};
 use crate::http::{Client, Url};
 use crate::json::Json;
 use crate::model::{Block, Model, ModelError, Price, Reply, Request, Role, Stop, Usage};
 
+/// A model behind a server with the OpenAI chat format.
 pub struct OpenAi {
     client: Client,
     url: String,
@@ -27,11 +28,13 @@ impl OpenAi {
         }
     }
 
+    /// Replaces the HTTP client, as for other timeouts.
     pub fn client(mut self, client: Client) -> OpenAi {
         self.client = client;
         self
     }
 
+    /// Needed for a limit on cost.
     pub fn price(mut self, price: Price) -> OpenAi {
         self.price = Some(price);
         self
@@ -132,7 +135,7 @@ struct Reading {
 }
 
 impl Reading {
-    fn event(&mut self, event: &Json, on_text: &mut dyn FnMut(&str)) -> bool {
+    fn event(&mut self, event: &Json, on_text: &mut dyn FnMut(&str) -> bool) -> bool {
         if let Some(error) = event.get("error") {
             self.error = Some(strange(error.text("message")));
             return false;
@@ -199,7 +202,7 @@ impl Model for OpenAi {
         self.price
     }
 
-    fn send(&self, request: &Request<'_>, on_text: &mut dyn FnMut(&str)) -> Result<Reply, ModelError> {
+    fn send(&self, request: &Request<'_>, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Reply, ModelError> {
         let url = Url::parse(&format!("{}/chat/completions", self.url)).map_err(failed)?;
         let bearer = format!("Bearer {}", self.key);
         let mut headers = vec![("Content-Type", "application/json"), ("Accept", "text/event-stream")];
@@ -222,13 +225,13 @@ impl Model for OpenAi {
         response
             .events(LIMIT, |data| {
                 if data.trim() == "[DONE]" {
-                    return false;
+                    return Ok(false);
                 }
                 match Json::parse(data) {
-                    Ok(event) => reading.event(&event, on_text),
+                    Ok(event) => go_on(reading.event(&event, on_text), on_text),
                     Err(_) => {
                         is_garbled = true;
-                        false
+                        Ok(false)
                     }
                 }
             })

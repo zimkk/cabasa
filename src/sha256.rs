@@ -38,6 +38,7 @@ fn block(state: &mut [u32; 8], bytes: &[u8]) {
     }
 }
 
+/// The SHA-256 of these parts, one after the other.
 pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut state: [u32; 8] =
         [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
@@ -84,6 +85,7 @@ pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
+/// The HMAC-SHA-256 of these parts, one after the other.
 pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut inner = [0x36u8; 64];
     let mut outer = [0x5cu8; 64];
@@ -104,6 +106,7 @@ pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     sha256(&[&outer[..], &digest[..]])
 }
 
+/// In lower case.
 pub fn hex(bytes: &[u8]) -> String {
     let digits = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);

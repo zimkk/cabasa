@@ -283,3 +283,30 @@ fn mcp_tools_ask_by_default_and_can_be_pinned() {
     assert!(Mcp::new(&url).pinned(&pin).tools().is_err());
     assert!(Mcp::new(&serve()).only(&["missing"]).tools().is_err());
 }
+
+#[test]
+fn an_answer_that_nobody_wants_is_cut_off() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let _ = socket.read(&mut [0u8; 16384]).unwrap();
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n").unwrap();
+        // Goes on until the other side closes.
+        while socket.write_all(b"data: {\"type\":\"ping\"}\n\n").is_ok() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let agent = Agent::new(Anthropic::new("claude-opus-5-6", "k").url(&url)).build().unwrap();
+    let mut run = agent.start(cabasa::Journal::in_memory()).unwrap();
+    let stopper = run.stopper();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        stopper.stop();
+    });
+    let outcome = run.say("Hello").unwrap();
+    assert!(matches!(&outcome.status, Status::Stopped(why) if why == "someone stopped the run"));
+    // It may have cost something, so all that was held counts.
+    assert!(outcome.used.tokens > 64_000);
+    server.join().unwrap();
+}

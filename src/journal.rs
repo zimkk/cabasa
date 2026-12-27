@@ -9,19 +9,23 @@ use std::io::{Read, Write};
 use crate::json::Json;
 use crate::sha256::{hex, hmac, sha256};
 
+/// One step of a run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
     pub number: u64,
     /// Seconds since 1970.
     pub time: u64,
+    /// What happened. docs/architecture.md lists the kinds.
     pub kind: String,
     pub data: Json,
+    /// Of this record and all before it.
     pub hash: String,
 }
 
 /// Where the first record's hash starts from.
 const START: &str = "cabasa-journal-1";
 
+/// Where a run is recorded.
 pub struct Journal {
     file: Option<File>,
     path: String,
@@ -73,6 +77,12 @@ impl Journal {
         Ok(Journal { file: Some(file), path: path.to_string(), key: key.as_bytes().to_vec(), records: Vec::new() })
     }
 
+    /// Opens the file if there is one, and else starts it.
+    pub fn at(path: &str) -> Result<Journal, String> {
+        if std::path::Path::new(path).exists() { Journal::open(path) } else { Journal::create(path) }
+    }
+
+    /// Opens a file to go on with it. `open_keyed` says more.
     pub fn open(path: &str) -> Result<Journal, String> {
         Journal::open_keyed(path, "")
     }
@@ -112,6 +122,7 @@ impl Journal {
         Ok(journal)
     }
 
+    /// All steps so far.
     pub fn records(&self) -> &Vec<Record> {
         &self.records
     }

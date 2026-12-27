@@ -18,6 +18,7 @@ pub enum Json {
 #[derive(Clone, Debug, PartialEq)]
 pub struct JsonError {
     pub message: &'static str,
+    /// How many bytes into the text.
     pub at: usize,
 }
 
@@ -44,6 +45,7 @@ impl Json {
         Ok(value)
     }
 
+    /// An object with these fields, in this order.
     pub fn object(fields: Vec<(&str, Json)>) -> Json {
         let mut all = Vec::with_capacity(fields.len());
         for (name, value) in fields {
@@ -52,10 +54,12 @@ impl Json {
         Json::Object(all)
     }
 
+    /// A string.
     pub fn str(text: &str) -> Json {
         Json::Str(text.to_string())
     }
 
+    /// A whole number, or a float if it is too large for one.
     pub fn from_u64(value: u64) -> Json {
         if value > i64::MAX as u64 { Json::Float(value as f64) } else { Json::Int(value as i64) }
     }
@@ -94,14 +98,17 @@ impl Json {
         }
     }
 
+    /// The text, if this is a string.
     pub fn as_str(&self) -> Option<&str> {
         if let Json::Str(text) = self { Some(text.as_str()) } else { None }
     }
 
+    /// The number, if this is a whole one.
     pub fn as_i64(&self) -> Option<i64> {
         if let Json::Int(value) = self { Some(*value) } else { None }
     }
 
+    /// The number, if this is a whole one and not negative.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Json::Int(value) if *value >= 0 => Some(*value as u64),
@@ -109,6 +116,7 @@ impl Json {
         }
     }
 
+    /// The number, if this is one.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Json::Int(value) => Some(*value as f64),
@@ -117,10 +125,12 @@ impl Json {
         }
     }
 
+    /// The truth value, if this is one.
     pub fn as_bool(&self) -> Option<bool> {
         if let Json::Bool(value) = self { Some(*value) } else { None }
     }
 
+    /// The items, if this is an array.
     pub fn as_array(&self) -> Option<&Vec<Json>> {
         if let Json::Array(items) = self { Some(items) } else { None }
     }
@@ -141,6 +151,7 @@ impl Json {
         }
     }
 
+    /// Adds this to `out` as JSON on one line.
     pub fn write(&self, out: &mut String) {
         match self {
             Json::Null => out.push_str("null"),

@@ -7,6 +7,7 @@ try:
 except ImportError:
     from mcp.server.fastmcp import FastMCP as Server
 
+# Port 0 means standard input and output.
 port = int(sys.argv[1])
 try:
     server = Server("test", port=port)
@@ -34,4 +35,7 @@ def greet(name: str) -> str:
     return f"Grüezi {name}"
 
 
-server.run(transport="streamable-http", **options)
+if port:
+    server.run(transport="streamable-http", **options)
+else:
+    server.run(transport="stdio")

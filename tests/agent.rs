@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cabasa::json::Json;
-use cabasa::model::{Block, Message, ModelError, Price, Reply, Stop, Usage};
+use cabasa::model::{Block, Message, Model, ModelError, Price, Reply, Request, Stop, Usage};
 use cabasa::state::State;
 use cabasa::{Agent, Answer, Event, Journal, Limits, Outcome, Policy, Script, Status, Tool, review};
 
@@ -388,6 +388,7 @@ fn events_tell_the_story() {
                 Event::Decided { verdict, .. } => format!("decided {}", verdict),
                 Event::Began { tool, .. } => format!("began {}", tool),
                 Event::Finished { content, .. } => format!("finished {}", content),
+                _ => "other".to_string(),
             });
         })
         .build()
@@ -460,4 +461,138 @@ fn builds_refuse_what_can_not_work() {
     assert!(Agent::new(Script::new()).tool(tool("two words")).build().is_err());
     assert!(Agent::new(Script::new()).tool(tool("a")).tool(tool("a")).build().is_err());
     assert!(Agent::new(Script::new()).tool(Tool::read("a", "")).build().is_err());
+}
+
+/// Usage as of a long conversation.
+fn long(text: &str, tokens: u64) -> Result<Reply, ModelError> {
+    let usage = Usage { input: tokens, output: 10, cache_read: 0, cache_write: 0 };
+    Ok(Reply { blocks: vec![Block::Text(text.to_string())], stop: Stop::End, usage: usage })
+}
+
+#[test]
+fn a_long_conversation_is_replaced_by_notes() {
+    let path = format!("{}/run.jsonl", folder("shorten"));
+    let model = Arc::new(Script::new().then(long("One.", 9_000)).says("Dana wants tea.").says("Two.").says("Three."));
+    let agent = Agent::with(model.clone()).shorten_at(5_000).build().unwrap();
+    {
+        let mut run = agent.start(Journal::create(&path).unwrap()).unwrap();
+        run.say("I am Dana").unwrap();
+        let outcome = run.say("Tea?").unwrap();
+        assert_eq!((outcome.text.as_str(), outcome.used.turns), ("Two.", 3));
+    }
+    let seen = model.seen();
+    // The notes are asked for after all that came before, and then stand for it.
+    assert_eq!((seen[1].len(), seen[2].len()), (4, 2));
+    assert_eq!(seen[1][..3], [seen[0].clone(), seen[1][1..3].to_vec()].concat()[..]);
+    assert!(format!("{:?}", seen[2][0]).contains("Dana wants tea."));
+    assert_eq!(seen[2][1], Message::user("Tea?"));
+    // Another process reads the same from the journal.
+    agent.start(Journal::at(&path).unwrap()).unwrap().say("More?").unwrap();
+    assert_eq!(model.seen()[3][..2], seen[2][..]);
+    assert_eq!(model.seen()[3].len(), 4);
+}
+
+#[test]
+fn notes_after_a_tool_call_leave_no_loose_ends() {
+    let call = Block::Call {
+        id: "a".to_string(),
+        name: "pay".to_string(),
+        input: Json::parse(r#"{"dollars":1}"#).map_err(|_| String::new()),
+    };
+    let usage = Usage { input: 9_000, output: 10, cache_read: 0, cache_write: 0 };
+    let model = Arc::new(
+        Script::new()
+            .then(Ok(Reply { blocks: vec![call], stop: Stop::Tools, usage: usage }))
+            // It calls a tool where it should write notes. The call isn't run, and it is asked again.
+            .calls(&[("b", "pay", r#"{"dollars":1}"#)])
+            .says("Counted once.")
+            .says("Done."),
+    );
+    let (count, tool) = counter();
+    let agent = Agent::with(model.clone()).tool(tool).policy(Policy::new().allow("*")).shorten_at(5_000).build();
+    assert_eq!(agent.unwrap().run("Go").unwrap().text, "Done.");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    // The answer to a call mustn't stand without its call.
+    assert_eq!(model.seen()[3].len(), 1);
+}
+
+/// Goes on for as long as someone reads.
+struct Endless;
+
+impl Model for Endless {
+    fn name(&self) -> String {
+        "endless".to_string()
+    }
+
+    fn price(&self) -> Option<Price> {
+        None
+    }
+
+    fn send(&self, _: &Request<'_>, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Reply, ModelError> {
+        while on_text("la ") {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err(ModelError { message: "stopped".to_string(), is_temporary: true, wait_seconds: None, may_cost: true })
+    }
+}
+
+#[test]
+fn a_run_can_be_stopped_from_another_thread() {
+    let agent = Agent::new(Endless).build().unwrap();
+    let mut run = agent.start(Journal::in_memory()).unwrap();
+    let stopper = run.stopper();
+    let thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        stopper.stop();
+    });
+    assert_eq!(why(&run.say("Sing").unwrap()), "someone stopped the run");
+    thread.join().unwrap();
+
+    // The time limit cuts an answer off too, and one stop ends one `say` only.
+    let agent = Agent::new(Endless).limits(Limits::new().seconds(1)).build().unwrap();
+    let mut run = agent.start(Journal::in_memory()).unwrap();
+    run.stopper().stop();
+    assert_eq!(why(&run.say("Sing").unwrap()), "someone stopped the run");
+    assert_eq!(why(&run.resume().unwrap()), "the time is up");
+}
+
+#[test]
+fn a_stop_reaches_sub_agents_and_open_calls_can_be_dropped() {
+    let helper = Agent::new(Endless).name("helper").build().unwrap();
+    let calls = [("a", "helper", r#"{"task":"Sing"}"#), ("b", "pay", r#"{"dollars":1}"#)];
+    let model = Arc::new(Script::new().calls(&calls).says("As you wish."));
+    let (count, tool) = counter();
+    let agent = Agent::with(model.clone())
+        .tool(Tool::agent("helper", "Sings.", helper, Limits::new()))
+        .tool(tool)
+        .policy(Policy::new().allow("*"))
+        .build()
+        .unwrap();
+    let mut run = agent.start(Journal::in_memory()).unwrap();
+    let stopper = run.stopper();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        stopper.stop();
+    });
+    assert_eq!(why(&run.say("Go").unwrap()), "someone stopped the run");
+    assert!(run.say("Something else").is_err());
+    run.reject_all("dana", "Never mind.").unwrap();
+    assert_eq!(run.say("Something else").unwrap().text, "As you wish.");
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    let seen = format!("{:?}", model.seen()[1]);
+    assert!(seen.contains("someone stopped the run") && seen.contains("Not run. Never mind."));
+}
+
+#[test]
+fn an_answer_without_a_count_uses_all_that_was_held() {
+    let silent =
+        || Ok(Reply { blocks: vec![Block::Text("Hm.".to_string())], stop: Stop::End, usage: Usage::default() });
+    let agent = Agent::new(Script::new().then(silent()).then(silent()))
+        .max_tokens(1_000)
+        .limits(Limits::new().tokens(1_800))
+        .build()
+        .unwrap();
+    let mut run = agent.start(Journal::in_memory()).unwrap();
+    assert!(run.say("Hello").unwrap().used.tokens > 1_000);
+    assert_eq!(why(&run.say("Hello").unwrap()), "the limit on tokens leaves no room for another turn");
 }

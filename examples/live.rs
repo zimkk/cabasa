@@ -1,0 +1,178 @@
+//! Tries every part of Cabasa that a real model has to agree with. It costs a few cents, and $1 at the very most.
+//!
+//! `ANTHROPIC_API_KEY=... cargo run --example live [model]`, or for a server with the OpenAI format:
+//! `OPENAI_BASE_URL=https://api.openai.com/v1 OPENAI_API_KEY=... cargo run --example live <model>`
+//!
+//! The output holds no secrets, so it can go into a bug report.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use cabasa::json::Json;
+use cabasa::model::{Model, Price};
+use cabasa::{Agent, Anthropic, Event, Journal, Limits, OpenAi, Policy, Status, Tool};
+
+type Check = fn(Arc<dyn Model>) -> Result<Costs, String>;
+
+/// Millionths of a dollar, and tokens.
+type Costs = (u64, u64);
+
+fn limits() -> Limits {
+    Limits::new().turns(8).tokens(200_000).dollars(0.15).seconds(180)
+}
+
+fn setting(name: &str) -> String {
+    std::env::var(name).unwrap_or(String::new())
+}
+
+fn model(name: Option<String>) -> Result<Arc<dyn Model>, String> {
+    let url = setting("OPENAI_BASE_URL");
+    if url.is_empty() {
+        let made = Anthropic::from_env(&name.unwrap_or("claude-opus-5-6".to_string()))?;
+        return Ok(Arc::new(made));
+    }
+    let name = name.ok_or("name the model".to_string())?;
+    let made = OpenAi::new(&url, &name, &setting("OPENAI_API_KEY")).price(Price {
+        // Cabasa doesn't know the price, so this assumes a dear one, for the limit on cost.
+        input: 5_000_000,
+        output: 25_000_000,
+        cache_read: 5_000_000,
+        cache_write: 5_000_000,
+    });
+    // OpenAI's own servers want the newer field, and most others the older one.
+    let is_new = url.contains("api.openai.com");
+    Ok(Arc::new(made.limit_field(if is_new { "max_completion_tokens" } else { "max_tokens" })))
+}
+
+fn agent(model: Arc<dyn Model>) -> cabasa::agent::Builder {
+    Agent::with(model).max_tokens(2_000).limits(limits())
+}
+
+fn expect(is_so: bool, what: &str, outcome: &cabasa::Outcome) -> Result<Costs, String> {
+    if is_so { Ok((outcome.used.cost, outcome.used.tokens)) } else { Err(format!("{}; {:?}", what, outcome)) }
+}
+
+fn text(model: Arc<dyn Model>) -> Result<Costs, String> {
+    let pieces = Arc::new(AtomicU64::new(0));
+    let inner = pieces.clone();
+    let agent = agent(model)
+        .on_event(move |_, event| {
+            if let Event::Text(_) = event {
+                inner.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .build()?;
+    let outcome = agent.run("Answer with the word kettle and nothing else.")?;
+    let is_right = outcome.is_done() && outcome.text.to_lowercase().contains("kettle");
+    expect(is_right && pieces.load(Ordering::SeqCst) > 0 && outcome.used.tokens > 0, "no streamed answer", &outcome)
+}
+
+fn tools(model: Arc<dyn Model>) -> Result<Costs, String> {
+    let calls = Arc::new(AtomicU64::new(0));
+    let inner = calls.clone();
+    let stock = Tool::read("stock", "Says how many pieces of one item are in stock.")
+        .choice("item", "The item", &["kettle", "teapot"])
+        .runs(move |input| {
+            inner.fetch_add(1, Ordering::SeqCst);
+            Ok(if input.text("item") == "kettle" { "417" } else { "386" }.to_string())
+        });
+    let agent = agent(model).tool(stock).build()?;
+    let outcome = agent.run("How many kettles and how many teapots are in stock? Look up both.")?;
+    let is_right = outcome.text.contains("417") && outcome.text.contains("386");
+    expect(outcome.is_done() && is_right && calls.load(Ordering::SeqCst) >= 2, "the tools weren't used", &outcome)
+}
+
+fn output(model: Arc<dyn Model>) -> Result<Costs, String> {
+    let schema = r#"{"type":"object","additionalProperties":false,"required":["city","country"],
+        "properties":{"city":{"type":"string"},"country":{"type":"string"}}}"#;
+    let agent = agent(model).output(Json::parse(schema).map_err(|error| error.to_string())?).build()?;
+    let outcome = agent.run("Where does the Eiffel Tower stand?")?;
+    let city = outcome.json.as_ref().map(|json| json.text("city")).unwrap_or("");
+    expect(outcome.is_done() && city == "Paris", "no JSON that fits", &outcome)
+}
+
+fn approval(model: Arc<dyn Model>) -> Result<Costs, String> {
+    let path = std::env::temp_dir().join(format!("cabasa-live-{}.jsonl", std::process::id()));
+    let path = path.to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&path);
+    let refund = Tool::write("refund", "Pays an order's price back. The shop's staff approves it on its own.")
+        .text("order", "The order's number")
+        .runs(|_| Ok("paid, with the receipt number 7731".to_string()));
+    let agent = agent(model).tool(refund).build()?;
+    let outcome = agent.start(Journal::create(&path)?)?.say("Refund order 1042, and tell me the receipt number.")?;
+    let call = match &outcome.status {
+        Status::Paused(calls) if calls.len() == 1 => calls[0].key.clone(),
+        _ => return Err(format!("it didn't wait for a person; {:?}", outcome)),
+    };
+    cabasa::review::approve(&path, "", &call, "the live test")?;
+    let outcome = agent.start(Journal::open(&path)?)?.resume()?;
+    let _ = std::fs::remove_file(&path);
+    expect(outcome.is_done() && outcome.text.contains("7731"), "it didn't go on after the approval", &outcome)
+}
+
+fn shorten(model: Arc<dyn Model>) -> Result<Costs, String> {
+    let count = Arc::new(AtomicU64::new(0));
+    let inner = count.clone();
+    let page =
+        Tool::read("page", "Gives a page of the shop's manual.").integer("number", "The page, from 1").runs(|input| {
+            Ok(format!("Page {}. {}", input.count("number"), "Rinse the kettle with water. ".repeat(150)))
+                .map(|text| if input.count("number") == 2 { format!("{} The code is 5519.", text) } else { text })
+        });
+    let agent = agent(model)
+        .tool(page)
+        .shorten_at(2_500)
+        .policy(Policy::new().max_calls("page", 6))
+        .on_event(move |_, event| {
+            if let Event::Shortened { .. } = event {
+                inner.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .build()?;
+    let outcome = agent.run("Read pages 1, 2 and 3 of the manual, one after the other. Which code does it name?")?;
+    let is_right = outcome.is_done() && outcome.text.contains("5519");
+    expect(is_right && count.load(Ordering::SeqCst) > 0, "the notes lost the thread", &outcome)
+}
+
+fn stop(model: Arc<dyn Model>) -> Result<Costs, String> {
+    let agent = agent(model).build()?;
+    let mut run = agent.start(Journal::in_memory())?;
+    let stopper = run.stopper();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        stopper.stop();
+    });
+    let outcome = run.say("Write a story about a kettle, as long as you can.")?;
+    let is_right = matches!(&outcome.status, Status::Stopped(why) if why == "someone stopped the run");
+    // What was held counts here, which is more than it cost.
+    expect(is_right, "it didn't stop", &outcome)
+}
+
+fn main() -> Result<(), String> {
+    let model = model(std::env::args().nth(1))?;
+    println!("Cabasa {} with {}\n", env!("CARGO_PKG_VERSION"), model.name());
+    let checks: [(&str, Check); 6] = [
+        ("streams an answer", text),
+        ("calls two tools and uses their results", tools),
+        ("gives JSON that fits a schema", output),
+        ("waits for approval, and goes on in a new run", approval),
+        ("shortens a long conversation and keeps the facts", shorten),
+        ("stops in the middle of an answer", stop),
+    ];
+    let (mut failed, mut cost, mut tokens) = (0, 0, 0);
+    for (name, check) in checks {
+        match check(model.clone()) {
+            Ok(used) => {
+                cost += used.0;
+                tokens += used.1;
+                println!("ok      {} ({} tokens)", name, used.1);
+            }
+            Err(why) => {
+                failed += 1;
+                println!("FAILED  {}\n        {}", name, why);
+            }
+        }
+    }
+    println!("\nAt most {} tokens and ${:.3}.", tokens, cost as f64 / 1_000_000.0);
+    if failed > 0 { Err(format!("{} of {} failed", failed, checks.len())) } else { Ok(()) }
+}

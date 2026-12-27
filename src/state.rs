@@ -12,10 +12,15 @@ use crate::policy::verdict;
 pub struct Call {
     /// Its turn and its place in that, such as `3.1`.
     pub key: String,
+    /// The model's name for this call.
     pub id: String,
+    /// The tool's name.
     pub tool: String,
+    /// `Err` with the raw text if it isn't JSON.
     pub input: Result<Json, String>,
+    /// How far it is.
     pub stage: Stage,
+    /// Whether it may run again after a crash without asking. Known once it has started.
     pub is_repeatable: bool,
     /// How often it was started.
     pub starts: u64,
@@ -39,14 +44,21 @@ impl std::fmt::Debug for Call {
     }
 }
 
+/// Where a run stands.
 pub struct State {
+    /// The agent's name.
     pub agent: String,
+    /// What the model sees next.
     pub messages: Vec<Message>,
+    /// What was used, and what is held for work that goes on.
     pub ledger: Ledger,
+    /// The latest turn's calls, until all have an answer.
     pub calls: Vec<Call>,
+    /// The answers so far.
     pub turns: u64,
     /// Whether the model has something to answer.
     pub wants_model: bool,
+    /// Why the last answer ended.
     pub stop: Stop,
     pub(crate) pending_turn: Option<Amount>,
     pub(crate) started: Vec<(String, u64)>,
@@ -140,6 +152,7 @@ fn stop_from_text(text: &str) -> Stop {
 }
 
 impl State {
+    /// Takes each step again, and fails at one that the rules refuse.
     pub fn replay(records: &[Record]) -> Result<State, String> {
         let mut state = State {
             agent: String::new(),
@@ -284,6 +297,27 @@ impl State {
                 self.known_tokens = data.count("context");
                 self.known_messages = self.messages.len();
             }
+            "shorten" => {
+                self.settle_turn(data)?;
+                let text = data.text("text");
+                if text.is_empty() || !self.wants_model {
+                    return Err("there is nothing to shorten".to_string());
+                }
+                // What a person asked last stays word for word. Tool results are in the text.
+                let last = self.messages.pop();
+                self.messages.clear();
+                self.messages.push(Message::user(&format!(
+                    "The conversation so far was too long to keep. These notes stand for it:\n\n{}\n\nGo on from here.",
+                    text
+                )));
+                if let Some(last) = last {
+                    if last.blocks.iter().all(|block| matches!(block, Block::Text(_))) && last.role == Role::User {
+                        self.messages.push(last);
+                    }
+                }
+                self.known_tokens = 0;
+                self.known_messages = 0;
+            }
             "rule" => {
                 self.step(data, Step::Rule(verdict(data.text("verdict"))))?;
                 self.close_calls();
@@ -358,18 +392,22 @@ impl State {
 
     /// The text of the last answer.
     pub fn text(&self) -> String {
-        let mut text = String::new();
-        if let Some(message) = self.messages.last() {
-            if message.role == Role::Assistant {
-                for block in message.blocks.iter() {
-                    match block {
-                        Block::Text(more) => text.push_str(more),
-                        Block::Opaque(json) if json.text("type") == "text" => text.push_str(json.text("text")),
-                        _ => {}
-                    }
-                }
-            }
+        match self.messages.last() {
+            Some(message) if message.role == Role::Assistant => text_of(&message.blocks),
+            _ => String::new(),
         }
-        text
     }
+}
+
+/// The text in some blocks, also where the provider added something to it, such as citations.
+pub(crate) fn text_of(blocks: &[Block]) -> String {
+    let mut text = String::new();
+    for block in blocks.iter() {
+        match block {
+            Block::Text(more) => text.push_str(more),
+            Block::Opaque(json) if json.text("type") == "text" => text.push_str(json.text("text")),
+            _ => {}
+        }
+    }
+    text
 }

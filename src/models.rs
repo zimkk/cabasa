@@ -17,8 +17,13 @@ const LIMIT: usize = 32 * 1024 * 1024;
 
 fn failed(error: HttpError) -> ModelError {
     let is_temporary = matches!(error, HttpError::Connect(_) | HttpError::Io(_));
-    let may_cost = matches!(error, HttpError::Io(_) | HttpError::Protocol(_));
+    let may_cost = matches!(error, HttpError::Io(_) | HttpError::Protocol(_) | HttpError::Stopped);
     ModelError { message: error.to_string(), is_temporary: is_temporary, wait_seconds: None, may_cost: may_cost }
+}
+
+/// Whether to read the next event: only if the answer isn't over, and its reader still wants it.
+fn go_on(is_open: bool, on_text: &mut dyn FnMut(&str) -> bool) -> Result<bool, HttpError> {
+    if is_open && !on_text("") { Err(HttpError::Stopped) } else { Ok(is_open) }
 }
 
 fn strange(message: &str) -> ModelError {

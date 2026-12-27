@@ -1,7 +1,7 @@
-//! Tools from an MCP server over HTTP.
+//! Tools from an MCP server, over HTTP or from a program on this machine.
 //!
 //! It speaks the stateless protocol of 2026-07-28, and falls back to 2025-11-25 with its sessions for servers
-//! that don't know the new one.
+//! that don't know the new one. A program is asked for the older one first, which nearly all of them know.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,19 @@ struct Server {
     mode: Mutex<Mode>,
     /// The next request's id. A session needs a new one for each.
     next_id: AtomicI64,
+    #[cfg(feature = "process")]
+    program: Option<Program>,
+    /// How long a program may take for an answer.
+    #[cfg(feature = "process")]
+    longest: std::time::Duration,
+}
+
+#[cfg(feature = "process")]
+struct Program {
+    name: String,
+    args: Vec<String>,
+    variables: Vec<(String, String)>,
+    running: Mutex<Option<Arc<crate::process::Process>>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -139,16 +152,7 @@ impl Server {
                 headers.push(("Mcp-Name".to_string(), header_value(params.text("name"))));
             }
             headers.extend_from_slice(extra);
-            let client =
-                Json::object(vec![("name", Json::str("cabasa")), ("version", Json::str(env!("CARGO_PKG_VERSION")))]);
-            params.set(
-                "_meta",
-                Json::object(vec![
-                    ("io.modelcontextprotocol/protocolVersion", Json::str(MODERN)),
-                    ("io.modelcontextprotocol/clientInfo", client),
-                    ("io.modelcontextprotocol/clientCapabilities", Json::Object(Vec::new())),
-                ]),
-            );
+            add_meta(&mut params);
         } else if method != "initialize" {
             headers.push(("MCP-Protocol-Version".to_string(), LEGACY.to_string()));
         }
@@ -188,9 +192,9 @@ impl Server {
             let read = response.events(LIMIT, |data| match Json::parse(data) {
                 Ok(json) if json.get("result").is_some() || json.get("error").is_some() => {
                     answer = json;
-                    false
+                    Ok(false)
                 }
-                _ => true,
+                _ => Ok(true),
             });
             if answer == Json::Null {
                 read.map_err(|error| other(format!("the MCP server failed: {}", error)))?;
@@ -222,23 +226,19 @@ impl Server {
     }
 
     fn open_session(&self) -> Result<Mode, String> {
-        let params = Json::object(vec![
-            ("protocolVersion", Json::str(LEGACY)),
-            ("capabilities", Json::Object(Vec::new())),
-            (
-                "clientInfo",
-                Json::object(vec![("name", Json::str("cabasa")), ("version", Json::str(env!("CARGO_PKG_VERSION")))]),
-            ),
-        ]);
         let mut id = String::new();
         let mut ignored = String::new();
-        self.post(&Mode::Legacy(String::new()), "initialize", params, &[], &mut id).map_err(tell)?;
+        self.post(&Mode::Legacy(String::new()), "initialize", greeting(), &[], &mut id).map_err(tell)?;
         let mode = Mode::Legacy(id);
         self.post(&mode, "notifications/initialized", Json::Object(Vec::new()), &[], &mut ignored).map_err(tell)?;
         Ok(mode)
     }
 
     fn ask(&self, method: &str, params: Json, extra: &[(String, String)]) -> Result<Json, String> {
+        #[cfg(feature = "process")]
+        if let Some(program) = &self.program {
+            return self.ask_program(program, method, params);
+        }
         // Twice at most goes on: to the older protocol, and to a new session. In both cases the server
         // refused the request before, so nothing happens twice.
         let mut mode = self.mode.lock().unwrap().clone();
@@ -259,6 +259,83 @@ impl Server {
             }
         }
     }
+}
+
+#[cfg(feature = "process")]
+impl Server {
+    /// The program, started and greeted if this is the first use of it.
+    fn running(&self, program: &Program) -> Result<Arc<crate::process::Process>, String> {
+        let mut running = program.running.lock().unwrap();
+        if let Some(process) = &*running {
+            return Ok(process.clone());
+        }
+        let process = Arc::new(crate::process::Process::start(&program.name, &program.args, &program.variables)?);
+        let answer = self.exchange(&process, "initialize", greeting())?;
+        *self.mode.lock().unwrap() = if answer.get("result").is_some() {
+            process.tell(&Json::object(vec![
+                ("jsonrpc", Json::str("2.0")),
+                ("method", Json::str("notifications/initialized")),
+            ]))?;
+            Mode::Legacy(String::new())
+        } else {
+            Mode::Modern
+        };
+        *running = Some(process.clone());
+        Ok(process)
+    }
+
+    fn exchange(&self, process: &crate::process::Process, method: &str, params: Json) -> Result<Json, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let message = Json::object(vec![
+            ("jsonrpc", Json::str("2.0")),
+            ("id", Json::Int(id)),
+            ("method", Json::str(method)),
+            ("params", params),
+        ]);
+        process.ask(id, &message, self.longest)
+    }
+
+    fn ask_program(&self, program: &Program, method: &str, params: Json) -> Result<Json, String> {
+        let process = self.running(program)?;
+        let mut params = params;
+        if *self.mode.lock().unwrap() == Mode::Modern {
+            add_meta(&mut params);
+        }
+        let answer = self.exchange(&process, method, params)?;
+        match answer.get("result") {
+            Some(result) => Ok(result.clone()),
+            None => {
+                let why = answer.at("error.message").and_then(|text| text.as_str()).unwrap_or("no reason given");
+                Err(format!("the MCP server says: {}", why))
+            }
+        }
+    }
+}
+
+/// Who we are.
+fn client_info() -> Json {
+    Json::object(vec![("name", Json::str("cabasa")), ("version", Json::str(env!("CARGO_PKG_VERSION")))])
+}
+
+/// What opens a session of the older protocol.
+fn greeting() -> Json {
+    Json::object(vec![
+        ("protocolVersion", Json::str(LEGACY)),
+        ("capabilities", Json::Object(Vec::new())),
+        ("clientInfo", client_info()),
+    ])
+}
+
+/// What each request of the newer protocol says about us.
+fn add_meta(params: &mut Json) {
+    params.set(
+        "_meta",
+        Json::object(vec![
+            ("io.modelcontextprotocol/protocolVersion", Json::str(MODERN)),
+            ("io.modelcontextprotocol/clientInfo", client_info()),
+            ("io.modelcontextprotocol/clientCapabilities", Json::Object(Vec::new())),
+        ]),
+    );
 }
 
 fn tell(failure: Failure) -> String {
@@ -298,6 +375,7 @@ fn result_text(result: &Json) -> Result<String, String> {
 }
 
 impl Mcp {
+    /// A server at this address.
     pub fn new(url: &str) -> Mcp {
         Mcp {
             server: Server {
@@ -306,6 +384,10 @@ impl Mcp {
                 headers: Vec::new(),
                 mode: Mutex::new(Mode::Unknown),
                 next_id: AtomicI64::new(1),
+                #[cfg(feature = "process")]
+                program: None,
+                #[cfg(feature = "process")]
+                longest: std::time::Duration::from_secs(300),
             },
             prefix: String::new(),
             only: Vec::new(),
@@ -314,12 +396,44 @@ impl Mcp {
         }
     }
 
+    /// A server that is a program on this machine, such as
+    /// `Mcp::program("npx", &["-y", "@modelcontextprotocol/server-filesystem", "."])`.
+    ///
+    /// It runs until the last of its tools is gone. It can do whatever you can, since only its calls go through the
+    /// policy. Of your environment it gets `PATH`, `HOME` and the like, and what `variable` adds.
+    #[cfg(feature = "process")]
+    pub fn program(name: &str, args: &[&str]) -> Mcp {
+        let mut made = Mcp::new("");
+        let args = args.iter().map(|arg| arg.to_string()).collect();
+        made.server.program =
+            Some(Program { name: name.to_string(), args: args, variables: Vec::new(), running: Mutex::new(None) });
+        made
+    }
+
+    /// Sets a variable of the program's environment, such as a token that it needs.
+    #[cfg(feature = "process")]
+    pub fn variable(mut self, name: &str, value: &str) -> Mcp {
+        if let Some(program) = &mut self.server.program {
+            program.variables.push((name.to_string(), value.to_string()));
+        }
+        self
+    }
+
+    /// How long a program may take for one answer, 300 seconds unless you set this. For a server over HTTP, set
+    /// the timeouts of its `client`.
+    #[cfg(feature = "process")]
+    pub fn longest(mut self, time: std::time::Duration) -> Mcp {
+        self.server.longest = time;
+        self
+    }
+
     /// Adds a header to each request, such as `Authorization`.
     pub fn header(mut self, name: &str, value: &str) -> Mcp {
         self.server.headers.push((name.to_string(), value.to_string()));
         self
     }
 
+    /// Replaces the HTTP client, as for other timeouts.
     pub fn client(mut self, client: Client) -> Mcp {
         self.server.client = client;
         self

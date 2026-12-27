@@ -43,27 +43,33 @@ fn tools_of_the_python_sdk() {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let tools = Mcp::new(&format!("http://127.0.0.1:{}/mcp", port)).reads(&["add"]).tools().unwrap();
-        assert_eq!(tools.iter().map(|tool| tool.name()).collect::<Vec<_>>(), ["add", "fail", "greet"]);
-        let calls = [
-            ("a", "add", r#"{"a":2,"b":40}"#),
-            ("b", "add", r#"{"a":1,"b":1}"#),
-            ("c", "greet", r#"{"name":"Zoë"}"#),
-            ("d", "fail", r#"{"why":"no luck"}"#),
-        ];
-        let model = Arc::new(Script::new().calls(&calls).says("Done."));
-        let agent = Agent::with(model.clone()).tools(tools).policy(Policy::new().allow("*")).build().unwrap();
-        assert!(agent.run("Go").unwrap().is_done());
-        let mut answers = Vec::new();
-        for block in model.seen()[1].last().unwrap().blocks.iter() {
-            if let Block::Answer { content, is_error, .. } = block {
-                answers.push((content.clone(), *is_error));
-            }
-        }
-        println!("{}: {:?}", python, answers);
-        assert_eq!(answers[0], ("42".to_string(), false));
-        assert_eq!(answers[1], ("2".to_string(), false));
-        assert_eq!(answers[2], ("Grüezi Zoë".to_string(), false));
-        assert!(answers[3].1);
+        check(python, Mcp::new(&format!("http://127.0.0.1:{}/mcp", port)));
+        #[cfg(feature = "process")]
+        check(python, Mcp::program(python, &["tests/sdk/server.py", "0"]));
     }
+}
+
+fn check(python: &str, server: Mcp) {
+    let tools = server.reads(&["add"]).tools().unwrap();
+    assert_eq!(tools.iter().map(|tool| tool.name()).collect::<Vec<_>>(), ["add", "fail", "greet"]);
+    let calls = [
+        ("a", "add", r#"{"a":2,"b":40}"#),
+        ("b", "add", r#"{"a":1,"b":1}"#),
+        ("c", "greet", r#"{"name":"Zoë"}"#),
+        ("d", "fail", r#"{"why":"no luck"}"#),
+    ];
+    let model = Arc::new(Script::new().calls(&calls).says("Done."));
+    let agent = Agent::with(model.clone()).tools(tools).policy(Policy::new().allow("*")).build().unwrap();
+    assert!(agent.run("Go").unwrap().is_done());
+    let mut answers = Vec::new();
+    for block in model.seen()[1].last().unwrap().blocks.iter() {
+        if let Block::Answer { content, is_error, .. } = block {
+            answers.push((content.clone(), *is_error));
+        }
+    }
+    println!("{}: {:?}", python, answers);
+    assert_eq!(answers[0], ("42".to_string(), false));
+    assert_eq!(answers[1], ("2".to_string(), false));
+    assert_eq!(answers[2], ("Grüezi Zoë".to_string(), false));
+    assert!(answers[3].1);
 }

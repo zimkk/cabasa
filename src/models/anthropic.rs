@@ -1,10 +1,11 @@
 //! Claude, through Anthropic's Messages API.
 
-use super::{LIMIT, failed, refused, strange};
+use super::{LIMIT, failed, go_on, refused, strange};
 use crate::http::{Client, Url};
 use crate::json::Json;
 use crate::model::{Block, Model, ModelError, Price, Reply, Request, Role, Stop, Usage};
 
+/// A Claude model behind Anthropic's API.
 pub struct Anthropic {
     client: Client,
     url: String,
@@ -29,6 +30,7 @@ fn known_price(model: &str) -> Option<Price> {
 }
 
 impl Anthropic {
+    /// Takes a model such as `claude-opus-5-6`, and an API key.
     pub fn new(model: &str, key: &str) -> Anthropic {
         Anthropic {
             client: Client::new(),
@@ -43,7 +45,10 @@ impl Anthropic {
 
     /// Takes the key from `ANTHROPIC_API_KEY`, and another server from `ANTHROPIC_BASE_URL`.
     pub fn from_env(model: &str) -> Result<Anthropic, String> {
-        let key = std::env::var("ANTHROPIC_API_KEY").map_err(|_| "ANTHROPIC_API_KEY isn't set".to_string())?;
+        let key = std::env::var("ANTHROPIC_API_KEY")
+            .ok()
+            .filter(|key| !key.is_empty())
+            .ok_or("ANTHROPIC_API_KEY isn't set. Keys are at https://platform.claude.com".to_string())?;
         let mut made = Anthropic::new(model, &key);
         if let Ok(url) = std::env::var("ANTHROPIC_BASE_URL") {
             made = made.url(&url);
@@ -57,6 +62,7 @@ impl Anthropic {
         self
     }
 
+    /// Replaces the HTTP client, as for other timeouts.
     pub fn client(mut self, client: Client) -> Anthropic {
         self.client = client;
         self
@@ -68,6 +74,7 @@ impl Anthropic {
         self
     }
 
+    /// Needed for a limit on cost with a model that Cabasa has no price for.
     pub fn price(mut self, price: Price) -> Anthropic {
         self.price = Some(price);
         self
@@ -237,7 +244,7 @@ impl Reading {
     }
 
     /// Takes one event, and says whether more are wanted.
-    fn event(&mut self, event: &Json, on_text: &mut dyn FnMut(&str)) -> bool {
+    fn event(&mut self, event: &Json, on_text: &mut dyn FnMut(&str) -> bool) -> bool {
         match event.text("type") {
             "message_start" => {
                 if let Some(usage) = event.at("message.usage") {
@@ -337,7 +344,7 @@ impl Model for Anthropic {
         self.price
     }
 
-    fn send(&self, request: &Request<'_>, on_text: &mut dyn FnMut(&str)) -> Result<Reply, ModelError> {
+    fn send(&self, request: &Request<'_>, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Reply, ModelError> {
         let url = Url::parse(&format!("{}/v1/messages", self.url)).map_err(failed)?;
         let mut headers = vec![
             ("Content-Type", "application/json"),
@@ -364,10 +371,10 @@ impl Model for Anthropic {
         let mut is_garbled = false;
         response
             .events(LIMIT, |data| match Json::parse(data) {
-                Ok(event) => reading.event(&event, on_text),
+                Ok(event) => go_on(reading.event(&event, on_text), on_text),
                 Err(_) => {
                     is_garbled = true;
-                    false
+                    Ok(false)
                 }
             })
             .map_err(failed)?;

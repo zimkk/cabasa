@@ -14,6 +14,7 @@ pub enum Block {
         name: String,
         input: Result<Json, String>,
     },
+    /// A tool's result.
     Answer {
         id: String,
         content: String,
@@ -23,12 +24,14 @@ pub enum Block {
     Opaque(Json),
 }
 
+/// Who said something. Tool results count as the user's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Role {
     User,
     Assistant,
 }
 
+/// One turn of a conversation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub role: Role,
@@ -36,6 +39,7 @@ pub struct Message {
 }
 
 impl Message {
+    /// Something that a person said.
     pub fn user(text: &str) -> Message {
         Message { role: Role::User, blocks: vec![Block::Text(text.to_string())] }
     }
@@ -49,6 +53,8 @@ pub struct ToolSpec {
     pub schema: Json,
 }
 
+/// What a provider has to send.
+#[non_exhaustive]
 pub struct Request<'a> {
     pub system: &'a str,
     pub messages: &'a [Message],
@@ -59,21 +65,26 @@ pub struct Request<'a> {
     pub output: Option<&'a Json>,
 }
 
+/// The tokens of one request.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Usage {
     /// Tokens read at the full price.
     pub input: u64,
     pub output: u64,
+    /// Tokens read from the cache.
     pub cache_read: u64,
+    /// Tokens read and also put into the cache.
     pub cache_write: u64,
 }
 
 impl Usage {
+    /// All tokens, whatever they cost.
     pub fn total(&self) -> u64 {
         self.input.saturating_add(self.output).saturating_add(self.cache_read).saturating_add(self.cache_write)
     }
 }
 
+/// Why an answer ended.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stop {
     /// The answer is complete.
@@ -86,16 +97,20 @@ pub enum Stop {
     Pause,
     /// The model or its provider declined.
     Refusal,
+    /// Anything else, in the provider's words. The run stops.
     Other(String),
 }
 
+/// A whole answer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reply {
     pub blocks: Vec<Block>,
     pub stop: Stop,
+    /// Leave it at 0 if the server gives no count. Then all that was held for the request counts.
     pub usage: Usage,
 }
 
+/// Why there is no answer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelError {
     pub message: String,
@@ -143,6 +158,8 @@ pub trait Model: Send + Sync {
     /// Needed only for an agent with a limit on cost.
     fn price(&self) -> Option<Price>;
 
-    /// Sends one request, and calls `on_text` with the answer's text as it comes.
-    fn send(&self, request: &Request<'_>, on_text: &mut dyn FnMut(&str)) -> Result<Reply, ModelError>;
+    /// Sends one request, and calls `on_text` with the answer's text as it comes. Call it with empty text for
+    /// any other sign of life. Once it gives `false`, nobody wants the answer, so close the connection and give
+    /// an error with `may_cost`.
+    fn send(&self, request: &Request<'_>, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Reply, ModelError>;
 }

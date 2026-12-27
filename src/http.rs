@@ -17,6 +17,7 @@ pub struct Url {
 }
 
 impl Url {
+    /// Takes `http://` and `https://`.
     pub fn parse(text: &str) -> Result<Url, HttpError> {
         let (is_https, rest) = if let Some(rest) = text.strip_prefix("https://") {
             (true, rest)
@@ -68,15 +69,21 @@ impl Url {
     }
 }
 
+/// Why a request failed.
 #[derive(Debug)]
 pub enum HttpError {
+    /// The address makes no sense.
     Url(String),
+    /// No connection came about, so the server got nothing.
     Connect(String),
+    /// The other side couldn't prove who it is, or OpenSSL failed. The server got nothing.
     Tls(String),
     /// The connection broke. The server may have done the request.
     Io(String),
     /// The server's answer isn't HTTP that this client understands, or is over a limit.
     Protocol(String),
+    /// The caller wanted no more of the answer.
+    Stopped,
 }
 
 impl fmt::Display for HttpError {
@@ -87,6 +94,7 @@ impl fmt::Display for HttpError {
             HttpError::Tls(why) => write!(f, "TLS failed: {}", why),
             HttpError::Io(why) => write!(f, "the connection broke: {}", why),
             HttpError::Protocol(why) => write!(f, "bad HTTP answer: {}", why),
+            HttpError::Stopped => write!(f, "stopped"),
         }
     }
 }
@@ -97,7 +105,9 @@ fn broken(error: io::Error) -> HttpError {
 
 /// Bytes both ways, over TCP or TLS.
 pub trait Stream: Send {
+    /// Reads some bytes, and gives 0 at the end.
     fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize>;
+    /// Writes all of the bytes.
     fn send(&mut self, bytes: &[u8]) -> io::Result<()>;
     /// Whether the other side still listens, as far as we can tell without waiting.
     fn is_open(&mut self) -> bool;
@@ -324,8 +334,13 @@ impl<'a> Response<'a> {
         String::from_utf8(all).map_err(|_| HttpError::Protocol("the body isn't UTF-8".to_string()))
     }
 
-    /// Calls `each` with the data of every server-sent event, until it gives `false` or the body ends.
-    pub fn events<F: FnMut(&str) -> bool>(&mut self, limit: usize, mut each: F) -> Result<(), HttpError> {
+    /// Calls `each` with the data of every server-sent event, until it gives `false` or the body ends. An error
+    /// from it ends this at once, and closes the connection.
+    pub fn events<F: FnMut(&str) -> Result<bool, HttpError>>(
+        &mut self,
+        limit: usize,
+        mut each: F,
+    ) -> Result<(), HttpError> {
         let mut line: Vec<u8> = Vec::new();
         let mut data = String::new();
         let mut has_data = false;
@@ -352,7 +367,7 @@ impl<'a> Response<'a> {
                 }
                 if line.is_empty() {
                     if has_data {
-                        goes_on = each(&data);
+                        goes_on = each(&data)?;
                     }
                     data.clear();
                     has_data = false;

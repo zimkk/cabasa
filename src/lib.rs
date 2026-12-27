@@ -12,6 +12,8 @@ pub mod mcp;
 pub mod model;
 pub mod models;
 pub mod policy;
+#[cfg(feature = "process")]
+mod process;
 pub mod review;
 pub mod schema;
 pub mod sha256;
@@ -20,7 +22,7 @@ pub mod state;
 mod tls;
 pub mod tool;
 
-pub use agent::{Agent, Answer, Event, Limits, Outcome, Run, Status};
+pub use agent::{Agent, Answer, Event, Limits, Outcome, Run, Status, Stopper};
 pub use cabasa_kernel::Stage;
 pub use journal::Journal;
 pub use json::Json;

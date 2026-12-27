@@ -143,9 +143,11 @@ struct Rule {
 pub struct Decision {
     /// `allow`, `ask` or `deny`.
     pub verdict: &'static str,
+    /// Shown to the approver and to the model.
     pub because: String,
 }
 
+/// Rules on which tool calls run. docs/policy.md has the format of a policy in a file.
 #[derive(Clone, Debug)]
 pub struct Policy {
     rules: Vec<Rule>,
@@ -193,10 +195,12 @@ impl Policy {
         self.rule(tools, "allow")
     }
 
+    /// A person decides on these tools.
     pub fn ask(self, tools: &str) -> Policy {
         self.rule(tools, "ask")
     }
 
+    /// These tools never run.
     pub fn deny(self, tools: &str) -> Policy {
         self.rule(tools, "deny")
     }

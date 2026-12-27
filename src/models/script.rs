@@ -13,15 +13,18 @@ pub struct Script {
 }
 
 impl Script {
+    /// An empty script, which answers with an error.
     pub fn new() -> Script {
         Script { replies: Mutex::new(Vec::new()), seen: Mutex::new(Vec::new()), price: None }
     }
 
+    /// Gives it a price, to test limits on cost.
     pub fn price(mut self, price: Price) -> Script {
         self.price = Some(price);
         self
     }
 
+    /// Gives this reply or error next.
     pub fn then(self, reply: Result<Reply, ModelError>) -> Script {
         self.replies.lock().unwrap().push(reply);
         self
@@ -65,7 +68,7 @@ impl Model for Script {
         self.price
     }
 
-    fn send(&self, request: &Request<'_>, on_text: &mut dyn FnMut(&str)) -> Result<Reply, ModelError> {
+    fn send(&self, request: &Request<'_>, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Reply, ModelError> {
         self.seen.lock().unwrap().push(request.messages.to_vec());
         let mut replies = self.replies.lock().unwrap();
         if replies.is_empty() {
@@ -80,7 +83,14 @@ impl Model for Script {
         if let Ok(reply) = &reply {
             for block in reply.blocks.iter() {
                 if let Block::Text(text) = block {
-                    on_text(text);
+                    if !on_text(text) {
+                        return Err(ModelError {
+                            message: "stopped".to_string(),
+                            is_temporary: false,
+                            wait_seconds: None,
+                            may_cost: true,
+                        });
+                    }
                 }
             }
         }

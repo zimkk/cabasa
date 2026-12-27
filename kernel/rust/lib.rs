@@ -9,7 +9,9 @@
 /// One limited quantity, such as tokens. `spent + held <= limit` always holds.
 #[derive(Clone, Copy)]
 pub struct Meter {
+    /// The most that may be spent.
     pub limit: u64,
+    /// What was used, up to the limit.
     pub spent: u64,
     /// Set aside for work in progress.
     pub held: u64,
@@ -18,6 +20,7 @@ pub struct Meter {
 }
 
 impl Meter {
+    /// An unused meter.
     pub fn new(limit: u64) -> Meter {
         Meter { limit: limit, spent: 0, held: 0, over: 0 }
     }
@@ -71,6 +74,7 @@ pub struct Amount {
     pub cost: u64,
 }
 
+/// A meter for each kind of amount.
 #[derive(Clone, Copy)]
 pub struct Ledger {
     pub turns: Meter,
@@ -80,6 +84,7 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// An unused ledger.
     pub fn new(limits: Amount) -> Ledger {
         Ledger {
             turns: Meter::new(limits.turns),
@@ -89,6 +94,7 @@ impl Ledger {
         }
     }
 
+    /// What nothing has used or holds.
     pub fn left(self) -> Amount {
         Amount {
             turns: self.turns.left(),
@@ -119,6 +125,7 @@ impl Ledger {
         Some(Ledger { turns: turns, calls: calls, tokens: tokens, cost: cost })
     }
 
+    /// Frees what was held, and counts what was used.
     pub fn settle(self, held: Amount, used: Amount) -> Ledger {
         Ledger {
             turns: self.turns.settle(held.turns, used.turns),
@@ -132,8 +139,11 @@ impl Ledger {
 /// What a rule says of a call.
 #[derive(Clone, Copy)]
 pub enum Verdict {
+    /// It may run.
     Allow,
+    /// A person decides.
     Ask,
+    /// It may not run.
     Deny,
 }
 
@@ -170,12 +180,18 @@ pub enum Stage {
     Unknown,
 }
 
+/// What can happen to a call.
 #[derive(Clone, Copy)]
 pub enum Step {
+    /// The policy decided.
     Rule(Verdict),
+    /// A person allowed it.
     Approve,
+    /// A person refused it, or no limit had room.
     Reject,
+    /// It starts.
     Start,
+    /// It ended, well or not.
     Finish,
     /// The process that ran it is gone.
     Lose,
