@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use cabasa_kernel::{Amount, Stage};
 
+use crate::attachment::{Attachment, tokens_of};
 use crate::budget::Budget;
-use crate::image::Image;
 use crate::journal::Journal;
 use crate::json::Json;
 use crate::model::{Block, Message, Model, ModelError, Price, Reply, Request, Role, Stop, ToolSpec, Usage};
@@ -612,8 +612,8 @@ fn size_of(message: &Message) -> u64 {
                         }
                 }
                 Block::Answer { id, content, .. } => id.len() + content.len(),
-                // No provider counts more than some 5,000 tokens for one.
-                Block::Image { .. } => 10_000,
+                // Twice, since the sum of bytes is halved.
+                Block::File { media, data } => 2 * tokens_of(media, data) as usize,
                 Block::Opaque(json) => json.to_string().len(),
             } as u64;
     }
@@ -666,14 +666,14 @@ impl<'a> Run<'a> {
         self.show(text, &[])
     }
 
-    /// Like `say`, with pictures.
-    pub fn show(&mut self, text: &str, images: &[Image]) -> Result<Outcome, String> {
+    /// Like `say`, with pictures or PDF documents.
+    pub fn show(&mut self, text: &str, files: &[Attachment]) -> Result<Outcome, String> {
         let mut data = vec![("text", Json::str(text))];
-        if !images.is_empty() {
-            let one = |image: &Image| {
-                Json::object(vec![("image", Json::str(&image.media)), ("data", Json::str(&image.data))])
+        if !files.is_empty() {
+            let one = |file: &Attachment| {
+                Json::object(vec![("file", Json::str(&file.media)), ("data", Json::str(&file.data))])
             };
-            data.push(("images", Json::Array(images.iter().map(one).collect())));
+            data.push(("files", Json::Array(files.iter().map(one).collect())));
         }
         self.record("user", Json::object(data), false)?;
         self.resume()
@@ -768,7 +768,7 @@ impl<'a> Run<'a> {
             let is_long = self.state.messages.len() > 2 && self.context_size() > self.agent.shorten_at;
             match self.turn(is_long, begun)? {
                 Turn::Replied => failures = 0,
-                Turn::Busy => std::thread::sleep(Duration::from_millis(20)),
+                Turn::Busy => std::thread::sleep(Duration::from_millis(20 + jitter() / 10)),
                 Turn::NoRoom(what) => {
                     return self
                         .outcome(Status::Stopped(format!("the limit on {} leaves no room for another turn", what)));
@@ -854,8 +854,9 @@ impl<'a> Run<'a> {
             Ok(held) => held,
             Err(what) => return Ok(Turn::NoRoom(what)),
         };
+        let mut ticket = 0;
         if let Some(budget) = &self.budget {
-            let (left, is_waited_on) = budget.look();
+            let (left, is_waited_on) = budget.look()?;
             let shared = room(left, context, extra.fees, price, agent.max_tokens);
             let is_less = shared.map(|shared| shared.tokens < held.tokens).unwrap_or(true);
             // Others may give back most of what they hold, and a longer answer is worth the wait.
@@ -868,14 +869,15 @@ impl<'a> Run<'a> {
                 Err(_) => return Ok(Turn::NoRoom("the shared budget")),
             }
             // Another run may have been faster.
-            if !budget.hold(held) {
-                return Ok(Turn::Busy);
+            match budget.hold(held)? {
+                Some(id) => ticket = id,
+                None => return Ok(Turn::Busy),
             }
         }
         let longest = held.tokens - context;
         let recorded = self.record("turn", Json::object(vec![("held", amount_to_json(held))]), false);
-        if let (Err(_), Some(budget)) = (&recorded, &self.budget) {
-            budget.settle(held, NOTHING);
+        if recorded.is_err() {
+            self.settle(ticket, held, NOTHING)?;
         }
         recorded?;
 
@@ -900,13 +902,14 @@ impl<'a> Run<'a> {
         match reply {
             Ok(reply) => {
                 let (used, context) = self.used_by(&reply, held, context);
-                if let Some(budget) = &self.budget {
-                    budget.settle(held, used);
-                }
+                // The journal gets the answer also if the budget's file fails.
+                let settled = self.settle(ticket, held, used);
                 if !is_shortening {
                     self.take_reply(reply, used, context)?;
+                    settled?;
                     return Ok(Turn::Replied);
                 }
+                settled?;
                 let notes = if reply.stop == Stop::End { text_of(&reply.blocks) } else { String::new() };
                 if notes.is_empty() {
                     let why =
@@ -923,17 +926,20 @@ impl<'a> Run<'a> {
             }
             Err(error) => {
                 let used = if error.may_cost { held } else { NOTHING };
-                if let Some(budget) = &self.budget {
-                    budget.settle(held, used);
-                }
+                let settled = self.settle(ticket, held, used);
                 let data = vec![("why", Json::str(&error.message)), ("used", amount_to_json(used))];
                 self.record("fail", Json::object(data), false)?;
+                settled?;
                 Ok(Turn::Failed(error))
             }
         }
     }
 
     /// What an answer used, and how long the conversation is with it.
+    fn settle(&self, ticket: u64, held: Amount, used: Amount) -> Result<(), String> {
+        self.budget.as_ref().map_or(Ok(()), |budget| budget.settle(ticket, held, used))
+    }
+
     fn used_by(&self, reply: &Reply, held: Amount, context: u64) -> (Amount, u64) {
         if reply.usage.total() == 0 {
             // The server didn't say. So all that was held counts, or no limit would hold.
@@ -966,6 +972,7 @@ impl<'a> Run<'a> {
                         ("output", Json::from_u64(reply.usage.output)),
                         ("cache_read", Json::from_u64(reply.usage.cache_read)),
                         ("cache_write", Json::from_u64(reply.usage.cache_write)),
+                        ("fees", Json::from_u64(reply.usage.fees)),
                     ]),
                 ),
                 ("context", Json::from_u64(context)),

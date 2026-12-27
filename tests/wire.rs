@@ -8,7 +8,7 @@ use std::time::Duration;
 use cabasa::http::{Client, HttpError, Url};
 use cabasa::json::Json;
 use cabasa::model::{Model, Usage};
-use cabasa::{Agent, Anthropic, Image, Journal, Limits, Mcp, OpenAi, Policy, Status, Tool};
+use cabasa::{Agent, Anthropic, Attachment, Journal, Limits, Mcp, OpenAi, Policy, Status, Tool};
 
 type Seen = Arc<Mutex<Vec<String>>>;
 
@@ -348,7 +348,7 @@ fn a_web_search_goes_back_unchanged_and_is_paid_for() {
 
 #[test]
 fn pictures_go_out_in_each_format() {
-    let picture = Image::new(b"GIF89a").unwrap();
+    let picture = Attachment::new(b"GIF89a").unwrap();
     let (url, seen) = serve(vec![vec![events(&CLAUDE_SAYS)]]);
     let agent = Agent::new(Anthropic::new("claude-opus-5-6", "key").url(&url)).build().unwrap();
     agent.start(Journal::in_memory()).unwrap().show("What is it?", std::slice::from_ref(&picture)).unwrap();
@@ -366,6 +366,40 @@ fn pictures_go_out_in_each_format() {
     let content = sent(&seen, 0).at("messages.0.content").unwrap().clone();
     assert_eq!(content.at("0.text").unwrap().as_str(), Some("What is it?"));
     assert_eq!(content.at("1.image_url.url").unwrap().as_str(), Some("data:image/gif;base64,R0lGODlh"));
+}
+
+#[test]
+fn documents_go_out_in_each_format() {
+    let document = Attachment::new(b"%PDF-1.7").unwrap();
+    let (url, seen) = serve(vec![vec![events(&CLAUDE_SAYS)]]);
+    let agent = Agent::new(Anthropic::new("claude-opus-5-6", "key").url(&url)).build().unwrap();
+    agent.start(Journal::in_memory()).unwrap().show("Sum it up", std::slice::from_ref(&document)).unwrap();
+    let block = sent(&seen, 0).at("messages.0.content.1").unwrap().clone();
+    assert_eq!(block.text("type"), "document");
+    assert_eq!(block.at("source.media_type").unwrap().as_str(), Some("application/pdf"));
+
+    let says = [r#"{"choices":[{"index":0,"delta":{"content":"Short"},"finish_reason":"stop"}]}"#, "[DONE]"];
+    let (url, seen) = serve(vec![vec![events(&says)]]);
+    let agent = Agent::new(OpenAi::new(&url, "local", "")).build().unwrap();
+    agent.start(Journal::in_memory()).unwrap().show("Sum it up", &[document]).unwrap();
+    let block = sent(&seen, 0).at("messages.0.content.1").unwrap().clone();
+    assert_eq!(block.at("file.file_data").unwrap().as_str(), Some("data:application/pdf;base64,JVBERi0xLjc="));
+}
+
+#[test]
+fn an_address_that_leads_nowhere_costs_little() {
+    // Like a host with a dead IPv6 route beside a good IPv4 one: `localhost` has both here, and only one listens.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let _ = socket.read(&mut [0u8; 4096]);
+        socket.write_all(&json("200 OK", "{}")).unwrap();
+    });
+    let url = Url::parse(&format!("http://localhost:{}/", port)).unwrap();
+    let begun = std::time::Instant::now();
+    assert_eq!(Client::new().request("POST", &url, &[], "").unwrap().status, 200);
+    assert!(begun.elapsed() < Duration::from_secs(3));
 }
 
 /// Streams that are cut, swapped and garbled, always the same ones. No answer may bring a run down.

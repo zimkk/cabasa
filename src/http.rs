@@ -3,8 +3,9 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Mutex;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Where a request goes.
@@ -389,9 +390,50 @@ impl<'a> Response<'a> {
     }
 }
 
+/// Connects to whichever address answers first. Each gets a quarter of a second before the next one is tried beside
+/// it, so a network where IPv6 leads nowhere costs that much, and not a whole timeout.
+fn first_of(addresses: &[SocketAddr], timeout: Duration) -> Result<TcpStream, String> {
+    let (sender, answers) = channel();
+    let mut why = "it has no address".to_string();
+    let mut open = 0;
+    for (i, address) in addresses.iter().enumerate() {
+        if i + 1 == addresses.len() && open == 0 {
+            // The usual case, which needs no thread.
+            return TcpStream::connect_timeout(address, timeout).map_err(|error| error.to_string());
+        }
+        let (sender, address) = (sender.clone(), *address);
+        std::thread::spawn(move || {
+            let _ = sender.send(TcpStream::connect_timeout(&address, timeout));
+        });
+        open += 1;
+        match answers.recv_timeout(Duration::from_millis(250)) {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(error)) => {
+                why = error.to_string();
+                open -= 1;
+            }
+            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {}
+        }
+    }
+    while open > 0 {
+        match answers.recv_timeout(timeout) {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(error)) => why = error.to_string(),
+            Err(_) => break,
+        }
+        open -= 1;
+    }
+    Err(why)
+}
+
+type Idle = Mutex<Vec<(String, Connection)>>;
+
+/// The idle connections of all clients, so that several models at one provider share them.
+static IDLE: OnceLock<Arc<Idle>> = OnceLock::new();
+
 /// Sends requests, and keeps idle connections for later ones. Threads may share it.
 pub struct Client {
-    idle: Mutex<Vec<(String, Connection)>>,
+    idle: Arc<Idle>,
     connect_timeout: Duration,
     read_timeout: Duration,
     proxy: Option<Url>,
@@ -417,7 +459,7 @@ impl Client {
         }
         let proxy = setting("HTTPS_PROXY");
         Client {
-            idle: Mutex::new(Vec::new()),
+            idle: IDLE.get_or_init(|| Arc::new(Mutex::new(Vec::new()))).clone(),
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(300),
             proxy: if proxy.is_empty() { None } else { Url::parse(&proxy).ok() },
@@ -465,19 +507,13 @@ impl Client {
     fn dial(&self, host: &str, port: u16) -> Result<TcpStream, HttpError> {
         let addresses =
             (host, port).to_socket_addrs().map_err(|error| HttpError::Connect(format!("{}: {}", host, error)))?;
-        let mut why = "it has no address".to_string();
-        for address in addresses {
-            match TcpStream::connect_timeout(&address, self.connect_timeout) {
-                Ok(stream) => {
-                    stream.set_nodelay(true).map_err(broken)?;
-                    stream.set_read_timeout(Some(self.read_timeout)).map_err(broken)?;
-                    stream.set_write_timeout(Some(self.read_timeout)).map_err(broken)?;
-                    return Ok(stream);
-                }
-                Err(error) => why = error.to_string(),
-            }
-        }
-        Err(HttpError::Connect(format!("{}:{}: {}", host, port, why)))
+        let addresses: Vec<SocketAddr> = addresses.collect();
+        let stream = first_of(&addresses, self.connect_timeout)
+            .map_err(|why| HttpError::Connect(format!("{}:{}: {}", host, port, why)))?;
+        stream.set_nodelay(true).map_err(broken)?;
+        stream.set_read_timeout(Some(self.read_timeout)).map_err(broken)?;
+        stream.set_write_timeout(Some(self.read_timeout)).map_err(broken)?;
+        Ok(stream)
     }
 
     fn connect(&self, url: &Url) -> Result<Connection, HttpError> {

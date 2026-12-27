@@ -17,6 +17,15 @@ tools = [
 ]
 
 
+async def answer(call):
+    try:
+        content, is_error = await functions[call.name](**call.input), False
+    except TypeError as error:
+        # A model does get a field's name wrong now and then.
+        content, is_error = str(error), True
+    return {"type": "tool_result", "tool_use_id": call.id, "content": content, "is_error": is_error}
+
+
 async def run(question):
     messages = [{"role": "user", "content": question}]
     used = [0] * 5
@@ -32,8 +41,7 @@ async def run(question):
         if reply.stop_reason != "tool_use":
             return "".join(b.text for b in reply.content if b.type == "text"), used
         calls = [b for b in reply.content if b.type == "tool_use"]
-        results = await asyncio.gather(*[functions[c.name](**c.input) for c in calls])
-        blocks = [{"type": "tool_result", "tool_use_id": c.id, "content": r} for c, r in zip(calls, results)]
+        blocks = await asyncio.gather(*[answer(c) for c in calls])
         messages.append({"role": "user", "content": blocks})
 
 

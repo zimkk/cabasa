@@ -1,13 +1,18 @@
-"""LangChain's agent on LangGraph, as its quick start has it."""
+"""LangChain's agent on LangGraph, as its quick start has it. With `BENCH_CACHE` it uses its middleware for the cache."""
 
 import asyncio
+import os
 
 from langchain.agents import create_agent
 from langchain_anthropic import ChatAnthropic
+from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
 from shop import find_orders, get_order, get_shipment, measure, model, system
 
 agent = create_agent(
-    ChatAnthropic(model=model, max_tokens=4000), [find_orders, get_order, get_shipment], system_prompt=system
+    ChatAnthropic(model=model, max_tokens=4000),
+    [find_orders, get_order, get_shipment],
+    system_prompt=system,
+    middleware=[AnthropicPromptCachingMiddleware()] if os.environ.get("BENCH_CACHE") else [],
 )
 
 

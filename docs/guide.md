@@ -61,7 +61,7 @@ let outcome = run.say("Summarize the open orders.")?;
 let outcome = run.say("Now only those from Bern.")?;    // it knows what came before
 ```
 
-To show pictures too: `run.show("What is broken here?", &[Image::read("kettle.jpg")?])`. They stay in the journal.
+To show pictures too: `run.show("What is broken here?", &[Attachment::read("kettle.jpg")?])`. They stay in the journal.
 
 An `Outcome` has the text, the JSON if you asked for it, what the run used, and one of these:
 

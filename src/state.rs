@@ -81,7 +81,7 @@ pub(crate) fn amount_to_json(amount: Amount) -> Json {
     ])
 }
 
-fn amount_from_json(json: Option<&Json>) -> Result<Amount, String> {
+pub(crate) fn amount_from_json(json: Option<&Json>) -> Result<Amount, String> {
     let json = json.ok_or("an amount is missing".to_string())?;
     let part = |name: &str| json.get(name).and_then(|value| value.as_u64()).ok_or(format!("no amount of {}", name));
     let cost = if json.get("cost") == Some(&Json::Null) { u64::MAX } else { part("cost")? };
@@ -105,14 +105,14 @@ pub(crate) fn blocks_to_json(blocks: &[Block]) -> Json {
                 ("content", Json::str(content)),
                 ("is_error", Json::Bool(*is_error)),
             ]),
-            Block::Image { media, data } => Json::object(vec![("image", Json::str(media)), ("data", Json::str(data))]),
+            Block::File { media, data } => Json::object(vec![("file", Json::str(media)), ("data", Json::str(data))]),
             Block::Opaque(json) => Json::object(vec![("opaque", json.clone())]),
         });
     }
     Json::Array(all)
 }
 
-fn blocks_from_json(json: Option<&Json>) -> Result<Vec<Block>, String> {
+pub(crate) fn blocks_from_json(json: Option<&Json>) -> Result<Vec<Block>, String> {
     let mut all = Vec::new();
     for block in json.and_then(|json| json.as_array()).ok_or("no blocks".to_string())?.iter() {
         if let Some(Json::Str(text)) = block.get("text") {
@@ -143,7 +143,7 @@ pub(crate) fn stop_to_text(stop: &Stop) -> String {
     }
 }
 
-fn stop_from_text(text: &str) -> Stop {
+pub(crate) fn stop_from_text(text: &str) -> Stop {
     match text {
         "end" => Stop::End,
         "tools" => Stop::Tools,
@@ -244,11 +244,11 @@ impl State {
                     return Err("the run is in the middle of a turn".to_string());
                 }
                 let mut message = Message::user(data.text("text"));
-                if let Some(Json::Array(images)) = data.get("images") {
-                    for image in images.iter() {
-                        message.blocks.push(Block::Image {
-                            media: image.text("image").to_string(),
-                            data: image.text("data").to_string(),
+                if let Some(Json::Array(files)) = data.get("files") {
+                    for file in files.iter() {
+                        message.blocks.push(Block::File {
+                            media: file.text("file").to_string(),
+                            data: file.text("data").to_string(),
                         });
                     }
                 }
@@ -325,7 +325,7 @@ impl State {
                     text
                 )));
                 if let Some(last) = last {
-                    if last.blocks.iter().all(|block| matches!(block, Block::Text(_) | Block::Image { .. }))
+                    if last.blocks.iter().all(|block| matches!(block, Block::Text(_) | Block::File { .. }))
                         && last.role == Role::User
                     {
                         self.messages.push(last);

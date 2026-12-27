@@ -20,8 +20,8 @@ pub enum Block {
         content: String,
         is_error: bool,
     },
-    /// A picture. `data` is in base64, and `media` says what it is, such as `image/png`.
-    Image {
+    /// A picture or a document. `data` is in base64, and `media` says what it is, such as `image/png`.
+    File {
         media: String,
         data: String,
     },

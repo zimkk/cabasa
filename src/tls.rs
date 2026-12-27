@@ -7,11 +7,31 @@
 use std::ffi::{CString, c_char, c_int, c_long, c_ulong, c_void};
 use std::io;
 use std::net::{IpAddr, TcpStream};
-use std::os::fd::AsRawFd;
 use std::ptr;
 use std::sync::OnceLock;
 
 use crate::http::{HttpError, Stream};
+
+#[cfg(unix)]
+fn number_of(socket: &TcpStream) -> c_int {
+    std::os::fd::AsRawFd::as_raw_fd(socket)
+}
+
+/// OpenSSL takes the socket as an `int` here too, which Windows' own numbers fit.
+#[cfg(windows)]
+fn number_of(socket: &TcpStream) -> c_int {
+    std::os::windows::io::AsRawSocket::as_raw_socket(socket) as c_int
+}
+
+/// The authorities that Windows trusts, which aren't in files.
+#[cfg(windows)]
+fn add_system_store(context: *mut c_void) -> bool {
+    unsafe extern "C" {
+        fn SSL_CTX_load_verify_store(context: *mut c_void, uri: *const c_char) -> c_int;
+    }
+    std::env::var("SSL_CERT_FILE").is_ok()
+        || unsafe { SSL_CTX_load_verify_store(context, c"org.openssl.winstore://".as_ptr()) } == 1
+}
 
 unsafe extern "C" {
     fn TLS_client_method() -> *const c_void;
@@ -33,6 +53,7 @@ unsafe extern "C" {
     fn ERR_get_error() -> c_ulong;
     fn ERR_error_string_n(code: c_ulong, buffer: *mut c_char, size: usize);
     fn ERR_clear_error();
+    fn RAND_bytes(buffer: *mut u8, count: c_int) -> c_int;
 }
 
 const VERIFY_PEER: c_int = 1;
@@ -88,6 +109,10 @@ fn context() -> Result<*mut c_void, HttpError> {
         {
             return Err(last_error());
         }
+        #[cfg(windows)]
+        if !add_system_store(context) {
+            return Err(format!("can't use Windows' certificates, which needs OpenSSL 3.2: {}", last_error()));
+        }
         SSL_CTX_set_verify(context, VERIFY_PEER, ptr::null());
         Ok(Context(context))
     });
@@ -95,6 +120,15 @@ fn context() -> Result<*mut c_void, HttpError> {
         Ok(context) => Ok(context.0),
         Err(why) => Err(HttpError::Tls(why.clone())),
     }
+}
+
+/// Bytes that nobody can guess.
+pub fn random() -> Result<[u8; 32], HttpError> {
+    let mut bytes = [0u8; 32];
+    if unsafe { RAND_bytes(bytes.as_mut_ptr(), 32) } != 1 {
+        return Err(HttpError::Tls(last_error()));
+    }
+    Ok(bytes)
 }
 
 struct Tls {
@@ -130,7 +164,7 @@ pub fn wrap(socket: TcpStream, host: &str) -> Result<Box<dyn Stream>, HttpError>
         if host.parse::<IpAddr>().is_err() && SSL_ctrl(ssl, SET_SERVER_NAME, 0, name.as_ptr() as *mut c_void) != 1 {
             return Err(HttpError::Tls(last_error()));
         }
-        if SSL_set_fd(ssl, tls.socket.as_raw_fd()) != 1 {
+        if SSL_set_fd(ssl, number_of(&tls.socket)) != 1 {
             return Err(HttpError::Tls(last_error()));
         }
         if SSL_connect(ssl) != 1 {

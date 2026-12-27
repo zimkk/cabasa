@@ -1,6 +1,7 @@
 //! MCP servers that are programs, here shell scripts that know which request comes next.
 
 #![cfg(feature = "process")]
+#![cfg(unix)]
 
 use std::time::{Duration, Instant};
 

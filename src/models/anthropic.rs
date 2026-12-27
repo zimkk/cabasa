@@ -229,8 +229,10 @@ fn write_block(block: &Block, out: &mut String) {
             crate::json::write_str(content, out);
             out.push_str(if *is_error { ",\"is_error\":true}" } else { "}" });
         }
-        Block::Image { media, data } => {
-            out.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":");
+        Block::File { media, data } => {
+            let kind = if media == "application/pdf" { "document" } else { "image" };
+            out.push_str(&format!("{{\"type\":\"{}\",", kind));
+            out.push_str("\"source\":{\"type\":\"base64\",\"media_type\":");
             crate::json::write_str(media, out);
             out.push_str(",\"data\":");
             crate::json::write_str(data, out);

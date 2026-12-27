@@ -10,12 +10,14 @@ const HELP: &str = "\
 cabasa: agents whose limits and approvals hold
 
   cabasa new <folder>                   Start a project
+  cabasa runs <folder>                  List the runs in a folder, and what they used
   cabasa show <journal>                 Show a run, step by step
   cabasa verify <journal>               Check a run's hashes, and each step against the rules
-  cabasa waiting <journal>              List the calls that wait for a person
+  cabasa waiting <journal or folder>    List the calls that wait for a person
   cabasa approve <journal> <call>       Let a call run when the agent resumes
   cabasa reject <journal> <call> [why]  Refuse a call, and tell the model why
   cabasa trace <journal> [url]          Print the run as an OpenTelemetry trace, or send it to a collector
+  cabasa login <url> [client id]        Sign in to an MCP server, for agents that use `signed_in`
 
 A collector's URL is such as http://localhost:4318. OTEL_EXPORTER_OTLP_HEADERS adds headers, as in a=b,c=d.
 A journal with a key takes it from CABASA_JOURNAL_KEY. Answers carry the name in CABASA_USER, or else USER.
@@ -56,7 +58,7 @@ fn key() -> String {
 fn user() -> String {
     match std::env::var("CABASA_USER") {
         Ok(name) => name,
-        Err(_) => std::env::var("USER").unwrap_or("someone".to_string()),
+        Err(_) => std::env::var("USER").or(std::env::var("USERNAME")).unwrap_or("someone".to_string()),
     }
 }
 
@@ -105,7 +107,7 @@ fn dependency() -> String {
 }
 
 fn new(folder: &str) -> Result<(), String> {
-    let name = match folder.trim_end_matches('/').rsplit('/').next() {
+    let name = match std::path::Path::new(folder).file_name().and_then(|name| name.to_str()) {
         Some(name) if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => {
             name
         }
@@ -122,7 +124,8 @@ fn new(folder: &str) -> Result<(), String> {
     std::fs::write(format!("{}/Cargo.toml", folder), manifest).map_err(fail)?;
     std::fs::write(format!("{}/src/main.rs", folder), MAIN).map_err(fail)?;
     std::fs::write(format!("{}/.gitignore", folder), "/target\n*.jsonl\n").map_err(fail)?;
-    println!("Made {}. Next:\n\n  cd {}\n  export ANTHROPIC_API_KEY=...\n  cargo run", folder, folder);
+    let set = if cfg!(windows) { "$env:ANTHROPIC_API_KEY = \"...\"" } else { "export ANTHROPIC_API_KEY=..." };
+    println!("Made {}. Next:\n\n  cd {}\n  {}\n  cargo run", folder, folder, set);
     Ok(())
 }
 
@@ -208,7 +211,50 @@ fn verify(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// How long ago, for a person.
+fn ago(time: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs()).unwrap_or(0);
+    match now.saturating_sub(time / 1000) {
+        seconds if seconds < 120 => format!("{} s ago", seconds),
+        seconds if seconds < 7_200 => format!("{} min ago", seconds / 60),
+        seconds if seconds < 172_800 => format!("{} h ago", seconds / 3_600),
+        seconds => format!("{} days ago", seconds / 86_400),
+    }
+}
+
+fn runs(folder: &str) -> Result<(), String> {
+    let (mut count, mut cost, mut calls) = (0, 0, 0);
+    for run in review::runs(folder, &key())?.iter() {
+        count += 1;
+        match run {
+            Ok(run) => {
+                cost += run.used.cost;
+                calls += run.waiting.len();
+                let used = format!("{} turns, {} tokens, {}", run.used.turns, run.used.tokens, dollars(run.used.cost));
+                println!(
+                    "{:<11} {}  {}  {}  {}",
+                    ago(run.time),
+                    run.path,
+                    line(&run.agent, 40),
+                    used,
+                    line(&run.status, 100)
+                );
+            }
+            Err(why) => println!("{:<11} {}", "broken", line(why, 300)),
+        }
+    }
+    println!("{} runs, {} in all, {} calls wait for a person.", count, dollars(cost), calls);
+    Ok(())
+}
+
 fn waiting(path: &str) -> Result<(), String> {
+    if std::path::Path::new(path).is_dir() {
+        for run in review::runs(path, &key())?.into_iter().flatten().filter(|run| !run.waiting.is_empty()) {
+            println!("{}  {}, {}", run.path, line(&run.agent, 40), ago(run.time));
+            waiting(&run.path)?;
+        }
+        return Ok(());
+    }
     let calls = review::waiting(path, &key())?;
     if calls.is_empty() {
         println!("Nothing waits.");
@@ -257,12 +303,23 @@ fn trace(path: &str, url: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+fn login(url: &str, id: &str) -> Result<(), String> {
+    cabasa::login(url, id, &|page| {
+        println!("Open this in your browser on this machine, and allow it there:\n\n  {}\n", page)
+    })?;
+    println!("Signed in. Agents of this user can now use {} with `signed_in`.", url);
+    Ok(())
+}
+
 fn run(args: &[&str]) -> Result<(), String> {
     match args {
         ["new", folder] => new(folder),
         ["show", path] => show(path),
         ["verify", path] => verify(path),
         ["waiting", path] => waiting(path),
+        ["runs", folder] => runs(folder),
+        ["login", url] => login(url, ""),
+        ["login", url, id] => login(url, id),
         ["trace", path] => trace(path, None),
         ["trace", path, url] => trace(path, Some(url)),
         ["approve", path, call] => {

@@ -33,7 +33,9 @@ agents = {
     "Cabasa": [built],
     "Loop by hand, Python SDK": [sys.executable, f"{here}/plain.py"],
     "LangGraph": [sys.executable, f"{here}/langgraph_agent.py"],
+    "LangGraph, told to cache": [sys.executable, f"{here}/langgraph_agent.py"],
     "Pydantic AI": [sys.executable, f"{here}/pydantic_agent.py"],
+    "Pydantic AI, told to cache": [sys.executable, f"{here}/pydantic_agent.py"],
 }
 if os.environ.get("BENCH_BEFORE"):
     agents["Cabasa before"] = [os.environ["BENCH_BEFORE"]]
@@ -41,19 +43,25 @@ if os.environ.get("BENCH_BEFORE"):
 env = {**os.environ, "BENCH_MANUAL": file.name}
 # The name goes in front of the instructions, so that no agent finds in the cache what another put there.
 children = {
-    name: subprocess.Popen([*command, f"[{name} {time.time()}]", model, runs], env=env, stdout=subprocess.PIPE, text=True)
+    name: subprocess.Popen(
+        [*command, f"[{name} {time.time()}]", model, runs],
+        env={**env, "BENCH_CACHE": "yes"} if "told" in name else env,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
     for name, command in agents.items()
 }
-print("| | Seconds a task | Right | Requests | New input | Written | Read from the cache | Output | Cost of 1,000 tasks |")
+print("| | Seconds a task (fastest to slowest) | Right | Requests | New input | Written | Read from the cache | Output | Cost of 1,000 tasks |")
 print("|---|---|---|---|---|---|---|---|---|")
 for name, child in children.items():
     rows = [[float(x) for x in line.split()] for line in child.communicate()[0].splitlines()]
     if child.returncode or not rows:
         print(f"| {name} | failed |")
         continue
-    seconds = statistics.median(row[0] for row in rows)
+    times = sorted(row[0] for row in rows)
+    seconds = f"{statistics.median(times):.1f} ({times[0]:.1f} to {times[-1]:.1f})"
     right = int(sum(row[1] for row in rows))
     mean = [statistics.mean(row[i] for row in rows) for i in range(2, 7)]
     cost = sum(count * each for count, each in zip(mean[1:], price)) / 1e6 * 1000
     cells = " | ".join(f"{value:,.0f}" for value in mean[1:])
-    print(f"| {name} | {seconds:.1f} | {right} of {len(rows)} | {mean[0]:.1f} | {cells} | ${cost:.2f} |")
+    print(f"| {name} | {seconds} | {right} of {len(rows)} | {mean[0]:.1f} | {cells} | ${cost:.2f} |")

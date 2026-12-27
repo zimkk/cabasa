@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cabasa::json::Json;
 use cabasa::model::{Model, Price};
-use cabasa::{Agent, Anthropic, Event, Image, Journal, Limits, OpenAi, Policy, Status, Tool};
+use cabasa::{Agent, Anthropic, Attachment, Event, Journal, Limits, OpenAi, Policy, Status, Tool};
 
 type Check = fn(Arc<dyn Model>) -> Result<Costs, String>;
 
@@ -157,12 +157,41 @@ fn correct(model: Arc<dyn Model>) -> Result<Costs, String> {
 }
 
 fn picture(model: Arc<dyn Model>) -> Result<Costs, String> {
-    let flag = Image::new(include_bytes!("flag.png"))?;
+    let flag = Attachment::new(include_bytes!("flag.png"))?;
     let agent = agent(model).build()?;
     let mut run = agent.start(Journal::in_memory())?;
     let outcome = run.show("Which color is the top half, and which the bottom half?", &[flag])?;
     let text = outcome.text.to_lowercase();
     expect(outcome.is_done() && text.contains("red") && text.contains("blue"), "it didn't see the picture", &outcome)
+}
+
+/// A document of one page with one line of text.
+fn page() -> String {
+    let words = "BT /F1 24 Tf 40 100 Td (The code of this kettle is 9047.) Tj ET";
+    let parts = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 200] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> >> >>"
+            .to_string(),
+        format!("<< /Length {} >>\nstream\n{}\nendstream", words.len(), words),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut file = "%PDF-1.4\n".to_string();
+    let mut places = "0000000000 65535 f \n".to_string();
+    for (i, part) in parts.iter().enumerate() {
+        places.push_str(&format!("{:010} 00000 n \n", file.len()));
+        file.push_str(&format!("{} 0 obj\n{}\nendobj\n", i + 1, part));
+    }
+    let start = file.len();
+    format!("{}xref\n0 6\n{}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", file, places, start)
+}
+
+fn document(model: Arc<dyn Model>) -> Result<Costs, String> {
+    let agent = agent(model).build()?;
+    let mut run = agent.start(Journal::in_memory())?;
+    let outcome = run.show("Which code does this document name?", &[Attachment::new(page().as_bytes())?])?;
+    expect(outcome.is_done() && outcome.text.contains("9047"), "it didn't read the document", &outcome)
 }
 
 fn cache(model: Arc<dyn Model>) -> Result<Costs, String> {
@@ -179,8 +208,21 @@ fn cache(model: Arc<dyn Model>) -> Result<Costs, String> {
         })
         .build()?;
     let outcome = agent.run("Look up today's date, and tell me.")?;
+    let is_right = outcome.is_done() && read.swap(0, Ordering::SeqCst) > 1_000;
+    let first = expect(is_right, "the second request read nothing from the cache", &outcome)?;
+    // Another run has the same instructions, and says something else from there on.
+    let outcome = agent.run("What does every kettle have? Answer in one line.")?;
     let is_right = outcome.is_done() && read.load(Ordering::SeqCst) > 1_000;
-    expect(is_right, "the second request read nothing from the cache", &outcome)
+    let second = expect(is_right, "another run read nothing from the cache", &outcome)?;
+    Ok((first.0 + second.0, first.1 + second.1))
+}
+
+/// The faster and dearer mode, and the cache that lasts longer, which only some models have.
+fn fast(name: &str) -> Result<Costs, String> {
+    let model = Anthropic::from_env(name)?.fast().cache_for_an_hour();
+    let agent = Agent::new(model).max_tokens(1_000).limits(limits()).build()?;
+    let outcome = agent.run("Answer with the word kettle and nothing else.")?;
+    expect(outcome.is_done() && outcome.text.to_lowercase().contains("kettle"), "no answer", &outcome)
 }
 
 /// Finds a mistake in a small program, mends it, and runs its test, with a policy that allows only that.
@@ -251,10 +293,14 @@ fn main() -> Result<(), String> {
         ("stops in the middle of an answer", stop),
         ("corrects an answer that fails a check", correct),
         ("sees a picture", picture),
+        ("reads a PDF document", document),
         ("mends a program with the tools for files and commands", mend),
     ];
     if is_claude {
         checks.push(("reads the start of a request from the cache", cache));
+        if model.name().contains("opus") {
+            checks.push(("answers in fast mode", |model| fast(&model.name())));
+        }
         checks.push(("searches the web, and goes on after it", |model| search(&model.name())));
     }
     let count = checks.len();

@@ -115,9 +115,24 @@ pub fn matches_pattern(pattern: &str, text: &str) -> bool {
     p == pattern.len()
 }
 
+/// Windows also takes `\` between the parts of a path.
+fn slashes(path: &str) -> String {
+    if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() }
+}
+
 /// Whether a path is in a folder, by its text alone. A path with `..` gets no answer.
 fn is_under(folder: &str, path: &str) -> Option<bool> {
+    let (folder, path) = (slashes(folder), slashes(path));
     if path.contains('\0') || path.split('/').any(|part| part == "..") {
+        return None;
+    }
+    // On Windows a file has several names: `a.`, `a::$DATA` and `LONGNA~1`, and `C:a` is relative.
+    let is_odd = |(i, part): (usize, &str)| {
+        part.ends_with(['.', ' ']) && part != "."
+            || part.contains('~')
+            || part.contains(':') && (i > 0 || part.len() != 2)
+    };
+    if cfg!(windows) && path.split('/').enumerate().any(is_odd) {
         return None;
     }
     if folder.starts_with('/') != path.starts_with('/') {
@@ -126,8 +141,18 @@ fn is_under(folder: &str, path: &str) -> Option<bool> {
     let parts = |text: &str| -> Vec<String> {
         text.split('/').filter(|part| !part.is_empty() && *part != ".").map(|part| part.to_string()).collect()
     };
-    let (folder, path) = (parts(folder), parts(path));
-    Some(path.len() >= folder.len() && path[..folder.len()] == folder[..])
+    let (folder, path) = (parts(&folder), parts(&path));
+    let is_under =
+        |folder: &[String], path: &[String]| path.len() >= folder.len() && path[..folder.len()] == folder[..];
+    if is_under(&folder, &path) {
+        return Some(true);
+    }
+    // These systems mostly take upper and lower case for the same, but it depends on the disk.
+    let small = |parts: &[String]| -> Vec<String> { parts.iter().map(|part| part.to_lowercase()).collect() };
+    if cfg!(any(windows, target_os = "macos")) && is_under(&small(&folder), &small(&path)) {
+        return None;
+    }
+    Some(false)
 }
 
 #[derive(Clone, Debug)]

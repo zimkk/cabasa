@@ -78,8 +78,13 @@ impl OpenAi {
                             ("content", Json::Str(content)),
                         ]));
                     }
-                    Block::Image { media, data } => {
+                    Block::File { media, data } => {
                         let url = Json::Str(format!("data:{};base64,{}", media, data));
+                        if media == "application/pdf" {
+                            let file = vec![("filename", Json::str("document.pdf")), ("file_data", url)];
+                            images.push(Json::object(vec![("type", Json::str("file")), ("file", Json::object(file))]));
+                            continue;
+                        }
                         images.push(Json::object(vec![
                             ("type", Json::str("image_url")),
                             ("image_url", Json::object(vec![("url", url)])),

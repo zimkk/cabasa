@@ -28,12 +28,14 @@ const START: &str = "cabasa-journal-1";
 /// Where a run is recorded.
 pub struct Journal {
     file: Option<File>,
+    /// Kept open for its lock.
+    _lock: Option<File>,
     path: String,
     key: Vec<u8>,
     records: Vec<Record>,
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         Ok(since) => since.as_millis() as u64,
         Err(_) => 0,
@@ -56,7 +58,7 @@ fn body(number: u64, time: u64, kind: &str, data: &Json) -> String {
 impl Journal {
     /// Keeps the records in memory only, so the run can't outlive its process.
     pub fn in_memory() -> Journal {
-        Journal { file: None, path: String::new(), key: Vec::new(), records: Vec::new() }
+        Journal { file: None, _lock: None, path: String::new(), key: Vec::new(), records: Vec::new() }
     }
 
     /// Starts a file, which mustn't exist yet.
@@ -72,9 +74,10 @@ impl Journal {
             .create_new(true)
             .open(path)
             .map_err(|error| format!("can't create {}: {}", path, error))?;
-        crate::lock::take(&file, path)?;
+        let lock = crate::lock::take(&file, path)?;
         sync_folder(path)?;
-        Ok(Journal { file: Some(file), path: path.to_string(), key: key.as_bytes().to_vec(), records: Vec::new() })
+        let (path, key) = (path.to_string(), key.as_bytes().to_vec());
+        Ok(Journal { file: Some(file), _lock: lock, path: path, key: key, records: Vec::new() })
     }
 
     /// Opens the file if there is one, and else starts it.
@@ -96,13 +99,14 @@ impl Journal {
             .read(true)
             .open(path)
             .map_err(|error| format!("can't open {}: {}", path, error))?;
-        crate::lock::take(&file, path)?;
+        let lock = crate::lock::take(&file, path)?;
         let (records, whole, is_cut) = load(&mut file, path, key)?;
         if is_cut {
             file.set_len(whole).map_err(|error| format!("can't mend {}: {}", path, error))?;
             file.sync_data().map_err(|error| format!("can't mend {}: {}", path, error))?;
         }
-        Ok(Journal { file: Some(file), path: path.to_string(), key: key.as_bytes().to_vec(), records: records })
+        let (path, key) = (path.to_string(), key.as_bytes().to_vec());
+        Ok(Journal { file: Some(file), _lock: lock, path: path, key: key, records: records })
     }
 
     /// Reads and checks a file without locking or changing it.
@@ -157,15 +161,24 @@ impl Journal {
     }
 }
 
+/// Whether this is between the parts of a path.
+fn is_slash(c: char) -> bool {
+    c == '/' || cfg!(windows) && c == '\\'
+}
+
 /// Where a sub-agent's journal is now, which is beside its caller's, also if both were moved.
 pub fn beside_of(path: &str, child: &str) -> String {
-    let folder = path.rfind('/').map(|at| &path[..at + 1]).unwrap_or("");
-    format!("{}{}", folder, child.rsplit('/').next().unwrap_or(""))
+    let folder = path.rfind(is_slash).map(|at| &path[..at + 1]).unwrap_or("");
+    format!("{}{}", folder, child.rsplit(is_slash).next().unwrap_or(""))
 }
 
 /// Makes a new file's name durable too.
 fn sync_folder(path: &str) -> Result<(), String> {
-    let folder = match path.rfind('/') {
+    if cfg!(windows) {
+        // It can't open folders, and writes names to its own journal.
+        return Ok(());
+    }
+    let folder = match path.rfind(is_slash) {
         Some(0) => "/",
         Some(at) => &path[..at],
         None => ".",

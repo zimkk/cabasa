@@ -11,7 +11,27 @@ use crate::json::Json;
 use crate::tool::Tool;
 
 /// What a program gets of our environment. The rest can hold secrets, such as the key for a model.
-pub(crate) const PASSED_ON: [&str; 8] = ["HOME", "LANG", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER"];
+pub(crate) const PASSED_ON: [&str; 18] = [
+    "HOME",
+    "LANG",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "TERM",
+    "TMPDIR",
+    "USER",
+    // Windows
+    "APPDATA",
+    "COMSPEC",
+    "LOCALAPPDATA",
+    "PATHEXT",
+    "PROGRAMFILES",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+];
 
 /// How much of each output is kept.
 const KEPT: usize = 50_000;

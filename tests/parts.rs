@@ -174,6 +174,8 @@ fn policies() {
     }
 }
 
+// Windows lets only some users make links.
+#[cfg(unix)]
 #[test]
 fn file_tools_stay_in_their_folder() {
     let top = std::env::temp_dir().join(format!("cabasa-files-{}", std::process::id()));
@@ -242,6 +244,7 @@ fn files_are_searched_and_edited() {
     std::fs::write(top.join("in/sub/b.txt"), "a kettle").unwrap();
     std::fs::write(top.join("in/.git/c"), "kettle").unwrap();
     std::fs::write(top.join("in/binary"), [0xff, 0xfe, b'k']).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&top, top.join("in/out")).unwrap();
     let folder = top.join("in").to_str().unwrap().to_string();
     let go = |name: &str, input: &str| use_file_tool(&folder, name, input);

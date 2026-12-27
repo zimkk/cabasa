@@ -8,7 +8,7 @@ use cabasa::json::Json;
 use cabasa::model::{Block, Message, Model, ModelError, Price, Reply, Request, Stop, Usage};
 use cabasa::state::State;
 use cabasa::{
-    Agent, Answer, Backup, Budget, Decision, Event, Image, Journal, Limits, Outcome, Policy, Script, Status, Tool,
+    Agent, Answer, Attachment, Backup, Budget, Decision, Event, Journal, Limits, Outcome, Policy, Script, Status, Tool,
     review, trace,
 };
 
@@ -741,7 +741,7 @@ fn runs_share_a_budget() {
             scope.spawn(|| (0..25).for_each(|_| assert!(agent.run("Hi").unwrap().is_done())));
         }
     });
-    assert_eq!(budget.used().turns, 200);
+    assert_eq!(budget.used().unwrap().turns, 200);
 
     let budget = Budget::new(Limits::new().turns(100).dollars(0.0025));
     let agent = Arc::new(Agent::new(Slow).max_tokens(1_000).budget(&budget).build().unwrap());
@@ -752,7 +752,10 @@ fn runs_share_a_budget() {
         })
         .collect();
     assert!(threads.into_iter().all(|thread| thread.join().unwrap()));
-    assert_eq!((budget.used().cost, budget.used().turns, budget.left().cost), (1_000, 10, 1_500));
+    assert_eq!(
+        (budget.used().unwrap().cost, budget.used().unwrap().turns, budget.left().unwrap().cost),
+        (1_000, 10, 1_500)
+    );
 
     // Then nothing passes it, whatever the runs' own limits are. A sub-agent draws on it too.
     let helper = Agent::new(Slow).max_tokens(1_000).build().unwrap();
@@ -763,7 +766,7 @@ fn runs_share_a_budget() {
         .build()
         .unwrap();
     assert!(lead.run("Go").unwrap().is_done());
-    assert_eq!(budget.used().turns, 13);
+    assert_eq!(budget.used().unwrap().turns, 13);
     let mut stopped = String::new();
     for _ in 0..40 {
         let outcome = agent.run("Hi").unwrap();
@@ -773,23 +776,94 @@ fn runs_share_a_budget() {
         }
     }
     assert!(stopped.contains("the shared budget"), "{}", stopped);
-    assert!(budget.used().cost <= 2_500);
+    assert!(budget.used().unwrap().cost <= 2_500);
 
     // A budget in money needs prices, like a limit.
     assert!(Agent::new(Script::new()).budget(&budget).build().is_err());
 }
 
 #[test]
+fn a_budget_in_a_file_holds_for_all_processes() {
+    let path = format!("{}/budget.json", folder("budget"));
+    let limits = || Limits::new().turns(30).dollars(0.0025);
+    // Each has its own, as in processes of their own.
+    let threads: Vec<_> = (0..10)
+        .map(|_| {
+            let budget = Budget::file(&path, limits());
+            std::thread::spawn(move || {
+                let agent = Agent::new(Slow).max_tokens(1_000).budget(&budget).build().unwrap();
+                agent.run("Hi").unwrap().is_done()
+            })
+        })
+        .collect();
+    assert!(threads.into_iter().all(|thread| thread.join().unwrap()));
+    let budget = Budget::file(&path, limits());
+    assert_eq!((budget.used().unwrap().cost, budget.left().unwrap().cost), (1_000, 1_500));
+
+    // What a crashed process held counts as used once its time is over.
+    let text = std::fs::read_to_string(&path).unwrap();
+    let held = |until: &str| {
+        let amount = r#"{"turns":1,"calls":0,"tokens":1400,"cost":1400}"#;
+        text.replace("\"held\":[]", &format!(r#""held":[{{"id":1,"until":{},"amount":{}}}]"#, until, amount))
+    };
+    std::fs::write(&path, held("9000000000000")).unwrap();
+    assert_eq!((budget.used().unwrap().cost, budget.left().unwrap().cost), (1_000, 100));
+    std::fs::write(&path, held("5")).unwrap();
+    assert_eq!((budget.used().unwrap().cost, budget.left().unwrap().cost), (2_400, 100));
+    let agent = Agent::new(Slow).max_tokens(1_000).budget(&budget).build().unwrap();
+    assert!(why(&agent.run("Hi").unwrap()).contains("the shared budget"));
+
+    // One that can't be read stops the run, and isn't taken for a new one.
+    std::fs::write(&path, "{").unwrap();
+    assert!(agent.run("Hi").is_err());
+}
+
+#[test]
+fn a_recorded_run_becomes_a_test_and_shows_in_its_folder() {
+    let folder = folder("recorded");
+    let path = format!("{}/run.jsonl", folder);
+    let helper = Agent::new(Script::new().says("4")).build().unwrap();
+    let script = Script::new()
+        .calls(&[("a", "help", r#"{"task":"2 + 2"}"#)])
+        .calls(&[("b", "pay", r#"{"dollars":4}"#)])
+        .says("It is 4.");
+    let (count, add) = counter();
+    let agent = |script: Script, policy: Policy, add: Tool| {
+        let helper = helper.clone();
+        let help = Tool::agent("help", "Helps.", helper, Limits::new());
+        Agent::new(script).name("sums").tool(help).tool(add).policy(policy).build().unwrap()
+    };
+    let first = agent(script, Policy::new().allow("*"), add.clone());
+    assert!(first.start(Journal::create(&path).unwrap()).unwrap().say("2 + 2?").unwrap().is_done());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    let again = Script::from_journal(&path, "").unwrap();
+    let strict = agent(again, Policy::new().allow("help").ask("*"), add);
+    let second = format!("{}/second.jsonl", folder);
+    let outcome = strict.start(Journal::create(&second).unwrap()).unwrap().say("2 + 2?").unwrap();
+    assert!(matches!(outcome.status, Status::Paused(_)));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    std::fs::write(format!("{}/bad.jsonl", folder), "{}\n").unwrap();
+    let runs = cabasa::review::runs(&folder, "").unwrap();
+    let seen: Vec<_> =
+        runs.iter().map(|run| run.as_ref().map(|run| (run.agent.as_str(), run.status.as_str()))).collect();
+    // A sub-agent's journal isn't a run of its own.
+    assert!(runs.len() == 3 && seen[0].is_err(), "{:?}", seen);
+    assert_eq!((seen[1].as_ref().unwrap(), seen[2].as_ref().unwrap()), (&("sums", "waiting"), &("sums", "done")));
+}
+
+#[test]
 fn pictures_are_part_of_the_conversation() {
     let path = format!("{}/run.jsonl", folder("picture"));
-    let picture = Image::new(b"\x89PNG\r\n\x1a\nrest").unwrap();
+    let picture = Attachment::new(b"\x89PNG\r\n\x1a\nrest").unwrap();
     let model = Arc::new(Script::new().says("A cat.").says("Yes."));
     let agent = Agent::with(model.clone()).build().unwrap();
     agent.start(Journal::create(&path).unwrap()).unwrap().show("What is it?", &[picture]).unwrap();
     agent.start(Journal::open(&path).unwrap()).unwrap().say("Sure?").unwrap();
     let blocks = &model.seen()[1][0].blocks;
-    assert_eq!(blocks[1], Block::Image { media: "image/png".to_string(), data: "iVBORw0KGgpyZXN0".to_string() });
-    assert!(Image::new(b"<svg></svg>").is_err());
+    assert_eq!(blocks[1], Block::File { media: "image/png".to_string(), data: "iVBORw0KGgpyZXN0".to_string() });
+    assert!(Attachment::new(b"<svg></svg>").is_err());
 }
 
 #[test]

@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use crate::json::Json;
 use crate::model::{Block, Message, Model, ModelError, Price, Reply, Request, Stop, Usage};
+use crate::state::{blocks_from_json, stop_from_text};
 
 /// Gives its replies in order. It keeps the messages of each request, for a test to look at.
 pub struct Script {
@@ -16,6 +17,32 @@ impl Script {
     /// An empty script, which answers with an error.
     pub fn new() -> Script {
         Script { replies: Mutex::new(Vec::new()), seen: Mutex::new(Vec::new()), price: None }
+    }
+
+    /// Gives the answers of a recorded run again. So a run that went wrong becomes a test: change the policy, the
+    /// limits or the tools, and see what comes of the same answers.
+    ///
+    /// The tools do run again, so give the agent ones that are safe to run in a test.
+    pub fn from_journal(path: &str, key: &str) -> Result<Script, String> {
+        let mut script = Script::new();
+        for record in crate::journal::Journal::read(path, key)?.iter() {
+            let data = &record.data;
+            let part = |name: &str| data.get("usage").map_or(0, |usage| usage.count(name));
+            let (blocks, stop) = match record.kind.as_str() {
+                "reply" => (blocks_from_json(data.get("blocks"))?, stop_from_text(data.text("stop"))),
+                "shorten" => (vec![Block::Text(data.text("text").to_string())], Stop::End),
+                _ => continue,
+            };
+            let usage = Usage {
+                input: part("input"),
+                output: part("output"),
+                cache_read: part("cache_read"),
+                cache_write: part("cache_write"),
+                fees: part("fees"),
+            };
+            script = script.then(Ok(Reply { blocks: blocks, stop: stop, usage: usage }));
+        }
+        Ok(script)
     }
 
     /// Gives it a price, to test limits on cost.
