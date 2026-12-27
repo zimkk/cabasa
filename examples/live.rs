@@ -148,9 +148,11 @@ fn shorten(model: Arc<dyn Model>) -> Result<Costs, String> {
 
 fn correct(model: Arc<dyn Model>) -> Result<Costs, String> {
     let agent = agent(model)
-        .check(|text| if text.trim().ends_with("over.") { Ok(()) } else { Err("End with the word: over.".to_string()) })
+        .check(
+            |text| if text.contains("BLUE") { Ok(()) } else { Err("Write the color in capital letters.".to_string()) },
+        )
         .build()?;
-    let outcome = agent.run("Name one color.")?;
+    let outcome = agent.run("Which color is a clear sky at noon? Answer with one word.")?;
     expect(outcome.is_done() && outcome.used.turns >= 2, "the check didn't correct it", &outcome)
 }
 
@@ -179,6 +181,30 @@ fn cache(model: Arc<dyn Model>) -> Result<Costs, String> {
     let outcome = agent.run("Look up today's date, and tell me.")?;
     let is_right = outcome.is_done() && read.load(Ordering::SeqCst) > 1_000;
     expect(is_right, "the second request read nothing from the cache", &outcome)
+}
+
+/// Finds a mistake in a small program, mends it, and runs its test, with a policy that allows only that.
+fn mend(model: Arc<dyn Model>) -> Result<Costs, String> {
+    let folder = std::env::temp_dir().join(format!("cabasa-live-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    let write = |name: &str, text: &str| std::fs::write(folder.join(name), text).map_err(|error| error.to_string());
+    write("total.sh", "# Prints the price of $1 kettles at $2 dollars each.\necho $(($1 + $2))\n")?;
+    write("test.sh", "[ \"$(sh total.sh 3 7)\" = 21 ] && echo passed || { echo failed; exit 1; }\n")?;
+    let policy = r#"{"rules":[
+        {"tools":"edit_file","when":{"path":{"equals":"total.sh"}},"then":"allow"},
+        {"tools":"run_command","when":{"args.0":{"equals":"test.sh"}},"then":"allow"}]}"#;
+    let path = folder.to_string_lossy().to_string();
+    let agent = agent(model)
+        .tools(cabasa::files::tools(&path)?)
+        .tool(cabasa::commands::tool(&path, &["sh"], 10)?)
+        .policy(Policy::parse(policy)?)
+        .build()?;
+    let outcome =
+        agent.run("`sh test.sh` fails. Mend total.sh with edit_file, and run the test again until it passes.");
+    let mended = std::fs::read_to_string(folder.join("total.sh")).unwrap_or(String::new());
+    let _ = std::fs::remove_dir_all(&folder);
+    let outcome = outcome?;
+    expect(outcome.is_done() && mended.contains('*'), "the program is still wrong", &outcome)
 }
 
 fn search(name: &str) -> Result<Costs, String> {
@@ -225,6 +251,7 @@ fn main() -> Result<(), String> {
         ("stops in the middle of an answer", stop),
         ("corrects an answer that fails a check", correct),
         ("sees a picture", picture),
+        ("mends a program with the tools for files and commands", mend),
     ];
     if is_claude {
         checks.push(("reads the start of a request from the cache", cache));

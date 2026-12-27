@@ -1,12 +1,12 @@
 //! Several models in place of one, for when a provider is down.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::model::{Model, ModelError, Price, Reply, Request, Usage};
 
-/// How long a model that failed is passed over.
-const PAUSE: Duration = Duration::from_secs(60);
+/// For how many seconds a model that failed is passed over.
+const PAUSE: u64 = 60;
 
 /// Asks the first model, and the next ones where that fails. One that failed is passed over for a minute.
 ///
@@ -36,7 +36,7 @@ impl Backup {
         let (mut good, mut bad) = (Vec::new(), Vec::new());
         for (i, when) in failed.iter().enumerate() {
             match when {
-                Some(when) if when.elapsed() < PAUSE => bad.push(i),
+                Some(when) if when.elapsed().as_secs() < PAUSE => bad.push(i),
                 _ => good.push(i),
             }
         }

@@ -139,7 +139,7 @@ The provider counts tokens after the fact, so the estimate can be too low. Then 
 ```rust
 let today = Budget::new(Limits::new().turns(10_000).tokens(50_000_000).dollars(25.0));
 let agent = Agent::new(model).budget(&today).build()?;       // and others, with the same budget
-println!("{:?}", today.used());
+println!("${:.2}", today.used().cost as f64 / 1e6);
 ```
 
 Each run keeps its own limits, and all of them together keep the budget, by the same proved core. While others hold what a run needs, it waits. Once the budget is used up, runs stop, and go on with `resume` under a new one. A budget counts turns, tokens and money. It lives in one process, so start the next one with what is left.
