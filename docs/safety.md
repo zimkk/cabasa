@@ -38,7 +38,7 @@ Each function is also proved never to panic, never to overflow and always to ret
 
 - **The specifications are the model.** A test compares the code's table of steps with the model's text, all 126 cases, and its meters with the model's formulas for all small numbers and at the edges.
 - **The framework runs in Rattle.** Its full compiler takes all of `src/` but the part that starts programs, and the 45 tests of agents, policies, parsers and the network pass in that build. The tests that start other processes can't run there, since Rattle can't start one.
-- **Real models.** `cargo run --example live` has a Claude model stream, call tools, fit a schema, wait for approval, use a sub-agent, shorten its conversation and stop halfway. It isn't part of `test.sh`, since it costs money.
+- **Real models.** `cargo run --example live` has a Claude model stream, call tools, fit a schema, wait for approval, use a sub-agent, shorten its conversation and stop halfway. Claude Opus 5.6, Sonnet 5.6 and Haiku 5.5 passed on December 27, 2026. Models with the OpenAI format were tried only against servers of our own. It isn't part of `test.sh`, since it costs money.
 - **The rest of the framework** has tests for approvals in another process, a process killed inside a tool, changed journals, limits within one turn, broken HTTP, wrong certificates, links that lead out of a folder, and MCP servers made with versions 1 and 2 of the official SDK.
 
 ## Not proved

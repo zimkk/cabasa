@@ -8,7 +8,7 @@ An enterprise can't build on that yet. So the same source builds with both compi
 |---|---|
 | The core's rules, `model/` | Proved in AnTT, for every sequence of steps |
 | The core's code, `kernel/src/lib.rt` | Written in Rattle, and its contracts proved by Rattle's compiler |
-| The framework, `src/*.rs` | Compiles in Rattle's Rust dialect, unchanged, and passes its tests there. It has no proofs |
+| The framework, `src/*.rs` | Compiles in Rattle's Rust dialect, unchanged, and passes its tests there. Only `process.rs` is left out, since Rattle can't start programs. It has no proofs |
 | HTTPS | Works through OpenSSL, which no theorem covers |
 
 `kernel/rust/lib.rs` is made from `lib.rt` by `kernel/to_rust.sh`, which removes the contracts. `kernel/to_rust.sh --check` shows that it is up to date.

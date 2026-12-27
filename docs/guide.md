@@ -141,7 +141,7 @@ let tools = Mcp::program("npx", &["-y", "@modelcontextprotocol/server-filesystem
     .tools()?;
 ```
 
-It starts with the first request and ends with the last of its tools. It gets `PATH`, `HOME` and a few more of your variables, but not the rest, which could hold your keys. What it writes to its standard error goes to yours. The policy decides on its calls, but the program itself can do whatever you can, so run only what you trust.
+It starts with the first request and ends with the last of its tools. It gets `PATH`, `HOME` and a few more of your variables, but not the rest, which could hold your keys. Behind a proxy, `npx` and the like also need `HTTPS_PROXY` or `NODE_EXTRA_CA_CERTS`, so pass those with `variable`. What it writes to its standard error goes to yours. The policy decides on its calls, but the program itself can do whatever you can, so run only what you trust.
 
 Every tool counts as one that writes unless `reads` names it, since a server's own word on that can't be trusted. `pinned` refuses the server's tools if a name, description or schema has changed since you looked. To get the value, pin to `"0"` and read the error.
 

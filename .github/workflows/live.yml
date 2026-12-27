@@ -7,9 +7,6 @@ on:
       model:
         description: The model
         default: claude-opus-5-6
-  # For a test of a branch that isn't merged yet.
-  push:
-    branches: [live-test]
 
 permissions:
   contents: read
