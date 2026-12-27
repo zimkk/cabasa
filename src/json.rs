@@ -146,7 +146,22 @@ impl Json {
         }
     }
 
-    /// The number in a field, or 0.
+    /// The whole number in a field, or 0.
+    pub fn integer(&self, name: &str) -> i64 {
+        self.get(name).and_then(|value| value.as_i64()).unwrap_or(0)
+    }
+
+    /// The number in a field, also one with a fraction, or 0.
+    pub fn number(&self, name: &str) -> f64 {
+        self.get(name).and_then(|value| value.as_f64()).unwrap_or(0.0)
+    }
+
+    /// Whether a field is `true`.
+    pub fn is(&self, name: &str) -> bool {
+        self.get(name) == Some(&Json::Bool(true))
+    }
+
+    /// The whole number in a field, or 0 if it is less than 0 or isn't there.
     pub fn count(&self, name: &str) -> u64 {
         match self.get(name) {
             Some(value) => value.as_u64().unwrap_or(0),

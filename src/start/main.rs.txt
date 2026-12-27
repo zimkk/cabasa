@@ -1,0 +1,60 @@
+//! An agent that looks things up by itself, and asks before it pays.
+
+use std::sync::Arc;
+
+use cabasa::{Agent, Anthropic, Journal, Limits, Model, Tool, terminal};
+
+fn agent(model: impl Model + 'static) -> Result<Arc<Agent>, String> {
+    // Reads run at once. Put your own database here.
+    let order = Tool::read("look_up_order", "Gives an order. Call it before you say anything about an order.")
+        .text("order", "The order's number")
+        .runs(|input| match input.text("order") {
+            "1042" => Ok("1 kettle, 48 dollars, delivered on Monday".to_string()),
+            other => Err(format!("there is no order {}", other)),
+        });
+
+    // Writes ask a person, unless a policy allows them.
+    let refund = Tool::write("refund", "Pays money back for an order.")
+        .text("order", "The order's number")
+        .number("dollars", "How much")
+        .runs(|input| Ok(format!("paid back {} dollars for order {}", input.number("dollars"), input.text("order"))));
+
+    Agent::new(model)
+        .name("support")
+        .instructions("You answer customers of a kettle shop. Be short.")
+        .tool(order)
+        .tool(refund)
+        // A run stops before it would pass one of these.
+        .limits(Limits::new().turns(20).dollars(0.50))
+        .on_event(terminal::show)
+        .approver(terminal::approve)
+        .build()
+}
+
+fn main() -> Result<(), String> {
+    let agent = agent(Anthropic::from_env("claude-opus-5-6")?)?;
+    // Every step goes into this file. After a crash, `run.resume()` goes on from it.
+    let mut run = agent.start(Journal::at("runs/support.jsonl")?)?;
+    if !run.state().calls.is_empty() {
+        run.resume()?;
+    }
+    println!("Try: My order 1042 came broken. Please pay it back.");
+    while let Some(text) = terminal::ask("\n> ").filter(|text| !text.is_empty()) {
+        let outcome = run.say(&text)?;
+        println!("\n[{:?}, ${:.4} so far]", outcome.status, outcome.used.cost as f64 / 1e6);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use cabasa::{Script, Status};
+
+    /// A script stands in for the model, so this needs no key and costs nothing.
+    #[test]
+    fn a_refund_waits_for_a_person() {
+        let model = Script::new().calls(&[("a", "refund", r#"{"order":"1042","dollars":48}"#)]);
+        let outcome = super::agent(model).unwrap().run("Pay it back").unwrap();
+        assert!(matches!(outcome.status, Status::Paused(_)));
+    }
+}

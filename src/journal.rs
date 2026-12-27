@@ -61,13 +61,16 @@ impl Journal {
         Journal { file: None, _lock: None, path: String::new(), key: Vec::new(), records: Vec::new() }
     }
 
-    /// Starts a file, which mustn't exist yet.
+    /// Starts a file, which mustn't exist yet. It makes the file's folder if there is none.
     pub fn create(path: &str) -> Result<Journal, String> {
         Journal::create_keyed(path, "")
     }
 
     /// Uses a secret key for the hashes. Without a key, anyone who can write the file can also make new hashes.
     pub fn create_keyed(path: &str, key: &str) -> Result<Journal, String> {
+        if let Some(folder) = std::path::Path::new(path).parent().filter(|folder| !folder.as_os_str().is_empty()) {
+            std::fs::create_dir_all(folder).map_err(|error| format!("can't make {}: {}", folder.display(), error))?;
+        }
         let file = OpenOptions::new()
             .append(true)
             .read(true)

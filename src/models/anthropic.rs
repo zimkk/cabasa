@@ -98,7 +98,7 @@ impl Anthropic {
     }
 
     /// Fast mode: up to 2.5 times as many tokens a second, for twice the price. Only some models have it, such as
-    /// `claude-opus-5-6`, and others refuse the request.
+    /// `claude-opus-5-5` and `claude-fable-5-2`, and others refuse the request.
     pub fn fast(mut self) -> Anthropic {
         self.is_fast = true;
         self

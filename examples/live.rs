@@ -299,7 +299,8 @@ fn main() -> Result<(), String> {
     if is_claude {
         checks.push(("reads the start of a request from the cache", cache));
         if model.name().contains("opus") {
-            checks.push(("answers in fast mode", |model| fast(&model.name())));
+            // Opus 5.6 has no fast mode.
+            checks.push(("answers in fast mode, with Opus 5.5", |_| fast("claude-opus-5-5")));
         }
         checks.push(("searches the web, and goes on after it", |model| search(&model.name())));
     }

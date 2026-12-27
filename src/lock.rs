@@ -3,7 +3,7 @@
 use std::fs::{File, OpenOptions, TryLockError};
 
 fn open(path: &str) -> Result<File, String> {
-    let made = OpenOptions::new().append(true).create(true).open(path);
+    let made = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path);
     made.map_err(|error| format!("can't lock {}: {}", path, error))
 }
 

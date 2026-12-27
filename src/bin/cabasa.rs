@@ -23,33 +23,8 @@ A collector's URL is such as http://localhost:4318. OTEL_EXPORTER_OTLP_HEADERS a
 A journal with a key takes it from CABASA_JOURNAL_KEY. Answers carry the name in CABASA_USER, or else USER.
 ";
 
-const MAIN: &str = r#"use cabasa::{Agent, Anthropic, Limits, Tool};
-
-fn main() -> Result<(), String> {
-    let model = Anthropic::from_env("claude-opus-5-6")?;
-
-    let add = Tool::read("add", "Adds two whole numbers.")
-        .integer("a", "The first number")
-        .integer("b", "The second number")
-        .runs(|input| {
-            let (a, b) = (input.get("a").and_then(|n| n.as_i64()), input.get("b").and_then(|n| n.as_i64()));
-            match (a, b) {
-                (Some(a), Some(b)) => a.checked_add(b).map(|sum| sum.to_string()).ok_or("too large".to_string()),
-                _ => Err("a and b must be whole numbers".to_string()),
-            }
-        });
-
-    let agent = Agent::new(model)
-        .instructions("You help with sums. Use the tool for each one.")
-        .tool(add)
-        .limits(Limits::new().turns(10).dollars(0.50))
-        .build()?;
-
-    let outcome = agent.run("What is 1234567 + 7654321?")?;
-    println!("{}", outcome.text);
-    Ok(())
-}
-"#;
+/// The first program of a new project.
+const MAIN: &str = include_str!("../start/main.rs.txt");
 
 fn key() -> String {
     std::env::var("CABASA_JOURNAL_KEY").unwrap_or(String::new())
@@ -123,9 +98,12 @@ fn new(folder: &str) -> Result<(), String> {
     );
     std::fs::write(format!("{}/Cargo.toml", folder), manifest).map_err(fail)?;
     std::fs::write(format!("{}/src/main.rs", folder), MAIN).map_err(fail)?;
-    std::fs::write(format!("{}/.gitignore", folder), "/target\n*.jsonl\n").map_err(fail)?;
+    std::fs::write(format!("{}/.gitignore", folder), "/target\n/runs\n").map_err(fail)?;
     let set = if cfg!(windows) { "$env:ANTHROPIC_API_KEY = \"...\"" } else { "export ANTHROPIC_API_KEY=..." };
-    println!("Made {}. Next:\n\n  cd {}\n  {}\n  cargo run", folder, folder, set);
+    println!(
+        "Made {}. Next:\n\n  cd {}\n  {}\n  cargo run\n\n`cargo test` tests it without a key.",
+        folder, folder, set
+    );
     Ok(())
 }
 

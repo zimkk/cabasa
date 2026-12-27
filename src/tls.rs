@@ -28,9 +28,12 @@ fn number_of(socket: &TcpStream) -> c_int {
 fn add_system_store(context: *mut c_void) -> bool {
     unsafe extern "C" {
         fn SSL_CTX_load_verify_store(context: *mut c_void, uri: *const c_char) -> c_int;
+        fn SSL_CTX_load_verify_file(context: *mut c_void, path: *const c_char) -> c_int;
     }
-    std::env::var("SSL_CERT_FILE").is_ok()
-        || unsafe { SSL_CTX_load_verify_store(context, c"org.openssl.winstore://".as_ptr()) } == 1
+    match std::env::var("SSL_CERT_FILE").ok().and_then(|path| CString::new(path).ok()) {
+        Some(path) => unsafe { SSL_CTX_load_verify_file(context, path.as_ptr()) == 1 },
+        None => unsafe { SSL_CTX_load_verify_store(context, c"org.openssl.winstore://".as_ptr()) == 1 },
+    }
 }
 
 unsafe extern "C" {

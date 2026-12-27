@@ -25,7 +25,11 @@ fn agent(path: &str, effect: &str, dies: bool, script: Script) -> std::sync::Arc
         if dies {
             // As hard as `kill -9`: nothing gets to clean up.
             let id = std::process::id().to_string();
-            Command::new("kill").args(["-9", id.as_str()]).status().unwrap();
+            if cfg!(windows) {
+                Command::new("taskkill").args(["/F", "/PID", id.as_str()]).status().unwrap();
+            } else {
+                Command::new("kill").args(["-9", id.as_str()]).status().unwrap();
+            }
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
         Ok("sent".to_string())

@@ -25,6 +25,7 @@ pub mod review;
 pub mod schema;
 pub mod sha256;
 pub mod state;
+pub mod terminal;
 #[cfg(feature = "tls")]
 mod tls;
 pub mod tool;
