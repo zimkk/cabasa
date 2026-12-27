@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a new minor version can break code, and this file says how. A journal of an older version stays readable.
 
-## 0.1.0, not released yet
+## 0.1.0
 
 The first version:
 
