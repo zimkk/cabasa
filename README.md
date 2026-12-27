@@ -64,7 +64,7 @@ cargo run
 
 ## Grow with it
 
-- **[One file](src/start/main.rs.txt)** is what `cabasa new` gives you: tools, limits, and a question in the terminal before it pays.
+- **[One file](src/bin/start/main.rs.txt)** is what `cabasa new` gives you: tools, limits, and a question in the terminal before it pays.
 - **[A team of agents](examples/team.rs):** a cheap model reads, a strong one decides, and all draw on one limit.
 - **[A desk that works alone](examples/desk.rs):** a folder of tickets, a policy, a budget for the day, approvals from the command line, and as many processes as you like. Kill it whenever you want. We killed ten processes over 120 tickets, with a stand-in for the model: every refund was paid, and none twice. With Claude Opus 5.6, two kills over 6 tickets gave the same.
 
@@ -100,7 +100,12 @@ Most of the time goes to the model, so no framework makes one task much faster. 
 
 The framework's own share, against a model that answers at once:
 
-@@MOCK@@
+| | Cabasa, journal on disk | Python SDK, no framework | LangGraph | Pydantic AI |
+|---|---|---|---|---|
+| Start, and one question with a tool call | 4 ms | 1,605 ms | 2,330 ms | 2,345 ms |
+| Each turn, over 100 turns | 0.13 ms | 3.28 ms | 8.56 ms | 13.88 ms |
+| 200 runs at once, 1.2 s at best | 1.27 s | 4.61 s | 8.37 s | 13.14 s |
+| Peak memory of those | 23 MB | 110 MB | 163 MB | 171 MB |
 
 [docs/benchmarks.md](docs/benchmarks.md) has the method and its limits.
 

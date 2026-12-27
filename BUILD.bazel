@@ -32,7 +32,10 @@ rattle_library(
 
 rattle_binary(
     name = "cli",
-    srcs = ["src/bin/cabasa.rs"],
+    srcs = [
+        "src/bin/cabasa.rs",
+        "src/bin/start/main.rs.txt",
+    ],
     cc_deps = [":openssl"],
     crate_env = {
         "CARGO_MANIFEST_DIR": ".",

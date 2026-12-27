@@ -24,7 +24,7 @@ A journal with a key takes it from CABASA_JOURNAL_KEY. Answers carry the name in
 ";
 
 /// The first program of a new project.
-const MAIN: &str = include_str!("../start/main.rs.txt");
+const MAIN: &str = include_str!("start/main.rs.txt");
 
 fn key() -> String {
     std::env::var("CABASA_JOURNAL_KEY").unwrap_or(String::new())

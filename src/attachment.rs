@@ -43,8 +43,27 @@ impl Attachment {
     }
 }
 
-/// About how many tokens a file has at most, by its base64. A page of a PDF counts as a picture and as text. Pages are
-/// taken as 50 KB each, since many files don't say how many there are without being unpacked.
+/// The pages of a PDF, or a guess by its size if it is packed so that they can't be counted.
+fn pages_of(bytes: &[u8]) -> u64 {
+    let mut count = 0;
+    for name in [&b"/Type /Page"[..], &b"/Type/Page"[..]] {
+        // `/Pages` is a list of them.
+        let is_page = |at: usize| bytes[at..].starts_with(name) && bytes.get(at + name.len()) != Some(&b's');
+        count += (0..bytes.len()).filter(|at| bytes[*at] == b'/' && is_page(*at)).count() as u64;
+    }
+    if count > 0 { count } else { bytes.len() as u64 / 20_000 + 1 }
+}
+
+/// About how many tokens a file has at most, by its base64. A page of a PDF counts as a picture and as text.
 pub(crate) fn tokens_of(media: &str, data: &str) -> u64 {
-    if media == "application/pdf" { 8_000 * (1 + data.len() as u64 * 3 / 4 / 50_000) } else { 5_000 }
+    if media == "application/pdf" { 6_000 * pages_of(&crate::base64::bytes_of(data)) } else { 5_000 }
+}
+
+#[test]
+fn pages_are_counted() {
+    let page = "<< /Type /Page >> <</Type/Page/Parent 1>> << /Type /Pages >>";
+    let data = crate::base64::base64(page.as_bytes());
+    assert_eq!(crate::base64::bytes_of(&data), page.as_bytes());
+    assert_eq!(tokens_of("application/pdf", &data), 12_000);
+    assert_eq!(pages_of(&[0; 50_000]), 3);
 }

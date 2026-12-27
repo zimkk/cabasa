@@ -253,6 +253,7 @@ impl Access {
         if let Source::Function(function) = &self.source {
             return function();
         }
+        safe_url(server)?;
         let mut kept = self.token.lock().unwrap();
         if let Some((token, end)) = &*kept {
             if now() < *end && token.as_str() != refused {
