@@ -1,30 +1,15 @@
-# Tries Cabasa against the real Claude API, for a few cents. Start it by hand from the Actions tab.
-# It needs the repository secret ANTHROPIC_API_KEY.
 name: live
-on:
-  workflow_dispatch:
-    inputs:
-      model:
-        description: The model
-        default: claude-opus-5-6
-
-permissions:
-  contents: read
-
+on: { push: { branches: [live-test] } }
+permissions: { contents: read }
 jobs:
   live:
-    strategy:
-      fail-fast: false
-      matrix:
-        model: ${{ fromJSON(inputs.model && format('["{0}"]', inputs.model) || '["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]') }}
+    strategy: { fail-fast: false, matrix: { model: [claude-opus-5-6, claude-sonnet-5-6, claude-haiku-5-5] } }
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: sudo apt-get update -q && sudo apt-get install -yq libssl-dev
-      - run: cargo build --release --example live
-      - run: target/release/examples/live "$MODEL"
+      - run: sudo apt-get update -q && sudo apt-get install -yq libssl-dev && cargo build --release --example live
+      - run: target/release/examples/live ${{ matrix.model }}
         env:
-          MODEL: ${{ matrix.model }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
