@@ -19,6 +19,10 @@ fn folder(name: &str) -> String {
     path.to_str().unwrap().to_string()
 }
 
+fn unpriced() -> cabasa::OpenAi {
+    cabasa::OpenAi::new("http://localhost/v1", "local", "")
+}
+
 fn counter() -> (Arc<AtomicU64>, Tool) {
     let count = Arc::new(AtomicU64::new(0));
     let inner = count.clone();
@@ -194,7 +198,7 @@ fn a_request_that_could_cost_too_much_is_not_sent() {
     assert!(why(&agent.run("Hello").unwrap()).contains("limit on cost"));
     assert!(model.seen().is_empty());
     // A limit that can't be kept is refused at once.
-    assert!(Agent::new(Script::new()).limits(Limits::new().dollars(1.0)).build().is_err());
+    assert!(Agent::new(unpriced()).limits(Limits::new().dollars(1.0)).build().is_err());
 }
 
 #[test]
@@ -257,7 +261,10 @@ fn a_sub_agent_can_not_pass_its_callers_limits() {
         .limits(Limits::new().turns(6))
         .build()
         .unwrap();
-    assert_eq!(agent.run("Go").unwrap().used.turns, 6);
+    // It got half of the five turns that were left, so its caller still has room for an answer.
+    let outcome = agent.run("Go").unwrap();
+    assert!(outcome.is_done());
+    assert_eq!(outcome.used.turns, 5);
 }
 
 #[test]
@@ -281,7 +288,7 @@ fn a_sub_agent_keeps_its_own_limits_too() {
 #[test]
 fn a_sub_agent_without_a_price_breaks_a_limit_on_cost() {
     let price = Price { input: 1, output: 1, cache_read: 1, cache_write: 1 };
-    let helper = || Agent::new(Script::new()).build().unwrap();
+    let helper = || Agent::new(unpriced()).build().unwrap();
     let priced = || Agent::new(Script::new().price(price));
     let tool = |share: Limits| Tool::agent("help", "", helper(), share);
     assert!(priced().tool(tool(Limits::new())).limits(Limits::new().dollars(1.0)).build().is_err());
@@ -734,7 +741,7 @@ fn runs_share_a_budget() {
     // Each request holds about 1,000 and uses 100, so few fit at once, but all ten fit one after the other.
     let quick = Script::new().price(Price { input: 1_000_000, output: 1_000_000, cache_read: 0, cache_write: 0 });
     let quick = (0..200).fold(quick, |script, _| script.says("ok"));
-    let budget = Budget::new(Limits::new().turns(200).dollars(0.5));
+    let budget = Budget::new().turns(200).dollars(0.5);
     let agent = Agent::new(quick).max_tokens(499_000).budget(&budget).build().unwrap();
     std::thread::scope(|scope| {
         for _ in 0..8 {
@@ -743,7 +750,7 @@ fn runs_share_a_budget() {
     });
     assert_eq!(budget.used().unwrap().turns, 200);
 
-    let budget = Budget::new(Limits::new().turns(100).dollars(0.0025));
+    let budget = Budget::new().turns(100).dollars(0.0025);
     let agent = Arc::new(Agent::new(Slow).max_tokens(1_000).budget(&budget).build().unwrap());
     let threads: Vec<_> = (0..10)
         .map(|_| {
@@ -779,17 +786,17 @@ fn runs_share_a_budget() {
     assert!(budget.used().unwrap().cost <= 2_500);
 
     // A budget in money needs prices, like a limit.
-    assert!(Agent::new(Script::new()).budget(&budget).build().is_err());
+    assert!(Agent::new(unpriced()).budget(&budget).build().is_err());
 }
 
 #[test]
 fn a_budget_in_a_file_holds_for_all_processes() {
     let path = format!("{}/budget.json", folder("budget"));
-    let limits = || Limits::new().turns(30).dollars(0.0025);
+    let budget = || Budget::file(&path).turns(30).dollars(0.0025);
     // Each has its own, as in processes of their own.
     let threads: Vec<_> = (0..10)
         .map(|_| {
-            let budget = Budget::file(&path, limits());
+            let budget = budget();
             std::thread::spawn(move || {
                 let agent = Agent::new(Slow).max_tokens(1_000).budget(&budget).build().unwrap();
                 agent.run("Hi").unwrap().is_done()
@@ -797,7 +804,7 @@ fn a_budget_in_a_file_holds_for_all_processes() {
         })
         .collect();
     assert!(threads.into_iter().all(|thread| thread.join().unwrap()));
-    let budget = Budget::file(&path, limits());
+    let budget = budget();
     assert_eq!((budget.used().unwrap().cost, budget.left().unwrap().cost), (1_000, 1_500));
 
     // What a crashed process held counts as used once its time is over.

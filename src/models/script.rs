@@ -10,13 +10,13 @@ use crate::state::{blocks_from_json, stop_from_text};
 pub struct Script {
     replies: Mutex<Vec<Result<Reply, ModelError>>>,
     seen: Mutex<Vec<Vec<Message>>>,
-    price: Option<Price>,
+    price: Price,
 }
 
 impl Script {
     /// An empty script, which answers with an error.
     pub fn new() -> Script {
-        Script { replies: Mutex::new(Vec::new()), seen: Mutex::new(Vec::new()), price: None }
+        Script { replies: Mutex::new(Vec::new()), seen: Mutex::new(Vec::new()), price: Price::default() }
     }
 
     /// Gives the answers of a recorded run again. So a run that went wrong becomes a test: change the policy, the
@@ -45,9 +45,9 @@ impl Script {
         Ok(script)
     }
 
-    /// Gives it a price, to test limits on cost.
+    /// Gives it a price, to test limits on cost. Without one it costs nothing.
     pub fn price(mut self, price: Price) -> Script {
-        self.price = Some(price);
+        self.price = price;
         self
     }
 
@@ -92,7 +92,7 @@ impl Model for Script {
     }
 
     fn price(&self, _: u64) -> Option<Price> {
-        self.price
+        Some(self.price)
     }
 
     fn send(&self, request: &Request<'_>, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Reply, ModelError> {

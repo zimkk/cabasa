@@ -130,6 +130,7 @@ pub fn reading(folder: &str) -> Result<Vec<Tool>, String> {
                     Err(_) => continue,
                 };
                 let name = file.strip_prefix(&for_find).unwrap_or(file).to_string_lossy().to_string();
+                let name = if cfg!(windows) { name.replace('\\', "/") } else { name };
                 for (i, line) in content.lines().enumerate().filter(|(_, line)| line.contains(text)) {
                     let line: String = line.chars().take(200).collect();
                     found.push(format!("{}:{}: {}", name, i + 1, line));

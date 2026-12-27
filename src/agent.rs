@@ -561,6 +561,15 @@ Answer with the notes only, and don't call a tool.";
 
 /// What to hold for a request that reads `context` tokens, or what has no room for it. The answer gets as many tokens
 /// as fit.
+/// A sub-agent's share, or half of what is left if that is less. The rest is for the caller itself, for others beside
+/// it, and for going on if the process dies meanwhile, since a share then counts as used.
+fn part(share: u64, left: u64) -> u64 {
+    if share < left || left == u64::MAX { share } else { left.div_ceil(2) }
+}
+
+/// Few answers are longer, in tokens.
+const ROOMY_ANSWER: u64 = 8_000;
+
 fn room(left: Amount, context: u64, fees: u64, price: Option<Price>, max_tokens: u64) -> Result<Amount, &'static str> {
     if left.turns == 0 {
         return Err("turns");
@@ -575,7 +584,10 @@ fn room(left: Amount, context: u64, fees: u64, price: Option<Price>, max_tokens:
         let dearest = Price { input: price.input.max(price.cache_write), ..price };
         let reading = dearest.of(&Usage { input: context, fees: fees, ..Usage::default() });
         let affordable = (left.cost.saturating_sub(reading) as u128 * 1_000_000) / (price.output.max(1) as u128);
-        longest = longest.min(affordable.min(u64::MAX as u128) as u64);
+        let affordable = affordable.min(u64::MAX as u128) as u64;
+        // Half of what is left, unless that is little. If the process dies now, all that was held counts as used,
+        // and the run could never go on.
+        longest = longest.min(affordable.min((affordable / 2).max(ROOMY_ANSWER)));
         if longest < least {
             return Err("cost");
         }
@@ -621,6 +633,11 @@ fn size_of(message: &Message) -> u64 {
 }
 
 impl<'a> Run<'a> {
+    /// Whether something is left to do, as after a crash or an approval. Then call `resume`.
+    pub fn is_open(&self) -> bool {
+        self.state.wants_model || !self.state.calls.is_empty()
+    }
+
     /// The conversation, the open calls and the budget.
     pub fn state(&self) -> &State {
         &self.state
@@ -825,7 +842,11 @@ impl<'a> Run<'a> {
             Status::Paused(_) => "paused".to_string(),
             Status::Stopped(why) => format!("stopped: {}", why),
         };
-        self.record("end", Json::object(vec![("status", Json::Str(word))]), true)?;
+        let data = Json::object(vec![("status", Json::Str(word))]);
+        // Whoever looks again and again at a run that waits doesn't make its journal longer.
+        if !self.journal.records().last().is_some_and(|last| last.kind == "end" && last.data == data) {
+            self.record("end", data, true)?;
+        }
         Ok(Outcome { status: status, text: text, json: json, used: self.state.used() })
     }
 
@@ -866,7 +887,9 @@ impl<'a> Run<'a> {
             match shared {
                 Ok(shared) if is_less => held = shared,
                 Ok(_) => {}
-                Err(_) => return Ok(Turn::NoRoom("the shared budget")),
+                Err("turns") => return Ok(Turn::NoRoom("turns of the shared budget")),
+                Err("tokens") => return Ok(Turn::NoRoom("tokens of the shared budget")),
+                Err(_) => return Ok(Turn::NoRoom("cost of the shared budget")),
             }
             // Another run may have been faster.
             match budget.hold(held)? {
@@ -893,7 +916,13 @@ impl<'a> Run<'a> {
             max_tokens: longest,
             output: if is_shortening { None } else { agent.output.as_ref() },
         };
+        let mut renewed = Instant::now();
         let reply = agent.model.send(&request, &mut |text| {
+            if let Some(budget) = self.budget.as_ref().filter(|_| renewed.elapsed().as_secs() >= 30) {
+                // If this fails, the share counts as used, which is safe.
+                let _ = budget.renew(ticket);
+                renewed = Instant::now();
+            }
             if !text.is_empty() && !is_shortening {
                 self.tell(&Event::Text(text));
             }
@@ -1097,9 +1126,9 @@ impl<'a> Run<'a> {
         }
         let mut held = Amount { turns: 0, calls: 1, tokens: 0, cost: 0 };
         if let Some(Work::Agent(_, share)) = self.agent.tool(&call.tool).map(|tool| &tool.work) {
-            held.turns = share.turns.min(left.turns);
-            held.calls = share.tool_calls.min(left.calls - 1) + 1;
-            held.tokens = share.tokens.min(left.tokens);
+            held.turns = part(share.turns, left.turns);
+            held.calls = part(share.tool_calls, left.calls - 1) + 1;
+            held.tokens = part(share.tokens, left.tokens);
             if held.turns == 0 {
                 return Err("turns");
             }
@@ -1107,7 +1136,7 @@ impl<'a> Run<'a> {
                 return Err("tokens");
             }
             if self.state.ledger.cost.limit != u64::MAX {
-                held.cost = share.cost.unwrap_or(u64::MAX).min(left.cost);
+                held.cost = part(share.cost.unwrap_or(u64::MAX), left.cost);
                 if held.cost == 0 {
                     return Err("cost");
                 }

@@ -137,7 +137,7 @@ impl fmt::Display for ModelError {
 }
 
 /// Millionths of a dollar for each million tokens. So a price of $4 is 4,000,000.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Price {
     pub input: u64,
     pub output: u64,

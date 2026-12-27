@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex};
 
 use cabasa_kernel::{Amount, Ledger};
 
-use crate::agent::Limits;
 use crate::journal::now;
 use crate::json::Json;
 use crate::state::{amount_from_json, amount_to_json, used_of};
@@ -16,16 +15,20 @@ use crate::state::{amount_from_json, amount_to_json, used_of};
 /// doesn't count tool calls or time.
 #[derive(Clone)]
 pub struct Budget {
+    limits: Amount,
     place: Arc<Place>,
 }
 
 enum Place {
     Memory(Mutex<Ledger>),
-    File { path: String, limits: Amount },
+    File(String),
 }
 
-/// How long a request can hold its share. Whoever held it longer has crashed, and so it counts as used.
-const LONGEST: u64 = 60 * 60 * 1000;
+/// How long a request can hold its share without a sign of life. Then its process has crashed, and the share counts
+/// as used.
+const LONGEST: u64 = 5 * 60 * 1000;
+
+const NO_LIMITS: Amount = Amount { turns: u64::MAX, calls: u64::MAX, tokens: u64::MAX, cost: u64::MAX };
 
 const NOTHING: Amount = Amount { turns: 0, calls: 0, tokens: 0, cost: 0 };
 
@@ -40,6 +43,8 @@ fn sum(a: Amount, b: Amount) -> Amount {
 
 /// What a file says: how much was used, and what is held, with a number and an end for each.
 struct Sheet {
+    /// The number for the next hold. None is used twice, or a late request could settle another's.
+    next: u64,
     used: Amount,
     held: Vec<(u64, u64, Amount)>,
 }
@@ -48,12 +53,13 @@ fn load(path: &str) -> Result<Sheet, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Sheet { used: NOTHING, held: Vec::new() });
+            return Ok(Sheet { next: 1, used: NOTHING, held: Vec::new() });
         }
         Err(error) => return Err(format!("{}: {}", path, error)),
     };
     let json = Json::parse(&text).map_err(|error| format!("{}: {}", path, error))?;
-    let mut sheet = Sheet { used: amount_from_json(json.get("used"))?, held: Vec::new() };
+    let mut sheet =
+        Sheet { next: json.count("next").max(1), used: amount_from_json(json.get("used"))?, held: Vec::new() };
     for one in json.get("held").and_then(|held| held.as_array()).unwrap_or(&Vec::new()).iter() {
         let amount = amount_from_json(one.get("amount"))?;
         if one.count("until") > now() {
@@ -74,7 +80,11 @@ fn save(path: &str, sheet: &Sheet) -> Result<(), String> {
             ("amount", amount_to_json(*amount)),
         ]));
     }
-    let json = Json::object(vec![("used", amount_to_json(sheet.used)), ("held", Json::Array(held))]);
+    let json = Json::object(vec![
+        ("next", Json::from_u64(sheet.next)),
+        ("used", amount_to_json(sheet.used)),
+        ("held", Json::Array(held)),
+    ]);
     // As a whole or not at all, also if the power fails.
     let fresh = format!("{}.new", path);
     let fail = |error: std::io::Error| format!("{}: {}", fresh, error);
@@ -99,23 +109,47 @@ fn ledger_of(limits: Amount, sheet: &Sheet) -> Ledger {
 }
 
 impl Budget {
-    /// Of `limits` it takes the turns, the tokens and the cost. It lives as long as this process.
-    pub fn new(limits: Limits) -> Budget {
-        Budget { place: Arc::new(Place::Memory(Mutex::new(Ledger::new(limits.amount())))) }
+    /// For the runs of this process. It has no limits until you set some.
+    pub fn new() -> Budget {
+        Budget { limits: NO_LIMITS, place: Arc::new(Place::Memory(Mutex::new(Ledger::new(NO_LIMITS)))) }
     }
 
     /// Keeps what was used in a file. So it holds across restarts, and for all processes and machines that use the
     /// same file. For a budget of each day, put the day into the file's name.
-    pub fn file(path: &str, limits: Limits) -> Budget {
-        Budget { place: Arc::new(Place::File { path: path.to_string(), limits: limits.amount() }) }
+    pub fn file(path: &str) -> Budget {
+        Budget { limits: NO_LIMITS, place: Arc::new(Place::File(path.to_string())) }
+    }
+
+    /// The most that all runs together may cost. Every model then needs a price.
+    pub fn dollars(self, dollars: f64) -> Budget {
+        let cost = (dollars * 1_000_000.0) as u64;
+        self.limited(|limits| limits.cost = cost)
+    }
+
+    /// The most tokens, read and written.
+    pub fn tokens(self, tokens: u64) -> Budget {
+        self.limited(|limits| limits.tokens = tokens)
+    }
+
+    /// The most requests to models.
+    pub fn turns(self, turns: u64) -> Budget {
+        self.limited(|limits| limits.turns = turns)
+    }
+
+    fn limited(mut self, change: impl FnOnce(&mut Amount)) -> Budget {
+        change(&mut self.limits);
+        if let Place::Memory(_) = &*self.place {
+            self.place = Arc::new(Place::Memory(Mutex::new(Ledger::new(self.limits))));
+        }
+        self
     }
 
     fn ledger(&self) -> Result<Ledger, String> {
         match &*self.place {
             Place::Memory(ledger) => Ok(*ledger.lock().unwrap()),
-            Place::File { path, limits } => {
+            Place::File(path) => {
                 let _lock = crate::lock::wait(path)?;
-                Ok(ledger_of(*limits, &load(path)?))
+                Ok(ledger_of(self.limits, &load(path)?))
             }
         }
     }
@@ -131,10 +165,7 @@ impl Budget {
     }
 
     pub(crate) fn limits_cost(&self) -> bool {
-        match &*self.place {
-            Place::Memory(ledger) => ledger.lock().unwrap().cost.limit != u64::MAX,
-            Place::File { limits, .. } => limits.cost != u64::MAX,
-        }
+        self.limits.cost != u64::MAX
     }
 
     /// What is left, and whether some request is on its way, so that more can come free. Both are of one moment, or
@@ -154,18 +185,32 @@ impl Budget {
                     0
                 }))
             }
-            Place::File { path, limits } => {
+            Place::File(path) => {
                 let _lock = crate::lock::wait(path)?;
                 let mut sheet = load(path)?;
-                if ledger_of(*limits, &sheet).hold(amount).is_none() {
+                if ledger_of(self.limits, &sheet).hold(amount).is_none() {
                     return Ok(None);
                 }
-                let id = sheet.held.iter().map(|(id, _, _)| *id).max().unwrap_or(0) + 1;
+                let id = sheet.next;
+                sheet.next += 1;
                 sheet.held.push((id, now() + LONGEST, amount));
                 save(path, &sheet)?;
                 Ok(Some(id))
             }
         }
+    }
+
+    /// Says that a request is still on its way.
+    pub(crate) fn renew(&self, id: u64) -> Result<(), String> {
+        if let Place::File(path) = &*self.place {
+            let _lock = crate::lock::wait(path)?;
+            let mut sheet = load(path)?;
+            if let Some(one) = sheet.held.iter_mut().find(|(other, _, _)| *other == id) {
+                one.1 = now() + LONGEST;
+            }
+            save(path, &sheet)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn settle(&self, id: u64, held: Amount, used: Amount) -> Result<(), String> {
@@ -175,7 +220,7 @@ impl Budget {
                 *ledger = ledger.settle(held, used);
                 Ok(())
             }
-            Place::File { path, .. } => {
+            Place::File(path) => {
                 let _lock = crate::lock::wait(path)?;
                 let mut sheet = load(path)?;
                 // One that isn't there any more took too long, and was counted in full.

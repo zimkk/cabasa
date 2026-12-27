@@ -221,7 +221,11 @@ fn runs(folder: &str) -> Result<(), String> {
             Err(why) => println!("{:<11} {}", "broken", line(why, 300)),
         }
     }
-    println!("{} runs, {} in all, {} calls wait for a person.", count, dollars(cost), calls);
+    if count == 0 {
+        println!("There is no journal (*.jsonl) in {}.", folder);
+    } else {
+        println!("Runs: {}. Cost: {}. Calls that wait for a person: {}.", count, dollars(cost), calls);
+    }
     Ok(())
 }
 
@@ -323,6 +327,14 @@ fn run(args: &[&str]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    // With `cabasa show ... | head` nobody reads the rest, which is no reason to complain.
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |why| {
+        if why.to_string().contains("failed printing to stdout") {
+            std::process::exit(0);
+        }
+        usual(why);
+    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(|arg| arg.as_str()).collect();
     match run(&args) {
