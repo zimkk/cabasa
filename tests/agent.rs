@@ -732,6 +732,17 @@ impl Model for Slow {
 #[test]
 fn runs_share_a_budget() {
     // Each request holds about 1,000 and uses 100, so few fit at once, but all ten fit one after the other.
+    let quick = Script::new().price(Price { input: 1_000_000, output: 1_000_000, cache_read: 0, cache_write: 0 });
+    let quick = (0..200).fold(quick, |script, _| script.says("ok"));
+    let budget = Budget::new(Limits::new().turns(200).dollars(0.5));
+    let agent = Agent::new(quick).max_tokens(499_000).budget(&budget).build().unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| (0..25).for_each(|_| assert!(agent.run("Hi").unwrap().is_done())));
+        }
+    });
+    assert_eq!(budget.used().turns, 200);
+
     let budget = Budget::new(Limits::new().turns(100).dollars(0.0025));
     let agent = Arc::new(Agent::new(Slow).max_tokens(1_000).budget(&budget).build().unwrap());
     let threads: Vec<_> = (0..10)

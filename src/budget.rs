@@ -36,9 +36,11 @@ impl Budget {
         self.ledger.lock().unwrap().cost.limit != u64::MAX
     }
 
-    /// Whether some request is on its way, so that more can come free.
-    pub(crate) fn is_waited_on(&self) -> bool {
-        self.ledger.lock().unwrap().turns.held > 0
+    /// What is left, and whether some request is on its way, so that more can come free. Both are of one moment, or
+    /// a run could take what was left before the last request ended for all that there is.
+    pub(crate) fn look(&self) -> (Amount, bool) {
+        let ledger = self.ledger.lock().unwrap();
+        (ledger.left(), ledger.turns.held > 0)
     }
 
     pub(crate) fn hold(&self, amount: Amount) -> bool {

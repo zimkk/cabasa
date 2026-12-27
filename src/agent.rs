@@ -855,10 +855,11 @@ impl<'a> Run<'a> {
             Err(what) => return Ok(Turn::NoRoom(what)),
         };
         if let Some(budget) = &self.budget {
-            let shared = room(budget.left(), context, extra.fees, price, agent.max_tokens);
+            let (left, is_waited_on) = budget.look();
+            let shared = room(left, context, extra.fees, price, agent.max_tokens);
             let is_less = shared.map(|shared| shared.tokens < held.tokens).unwrap_or(true);
             // Others may give back most of what they hold, and a longer answer is worth the wait.
-            if is_less && budget.is_waited_on() {
+            if is_less && is_waited_on {
                 return Ok(Turn::Busy);
             }
             match shared {
