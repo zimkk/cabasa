@@ -115,14 +115,20 @@ pub fn reading(folder: &str) -> Result<Vec<Tool>, String> {
             "Finds a text in all files below a folder. Gives each line that has it, with its file and number.",
         )
         .text("text", "The text, exactly as written")
-        .text("path", "The folder, or `.` for the top one")
+        .text("path", "The folder or file, or `.` for the top one")
         .runs(move |input| {
             let (text, folder) = (input.text("text"), inside(&for_find, input.text("path"))?);
             if text.is_empty() {
                 return Err("give a text".to_string());
             }
             let mut files = Vec::new();
-            walk(&folder, &mut files);
+            if folder.is_file() {
+                files.push(folder);
+            } else if folder.is_dir() {
+                walk(&folder, &mut files);
+            } else {
+                return Err("there is no such folder".to_string());
+            }
             let mut found = Vec::new();
             for file in files.iter() {
                 let content = match fs::read_to_string(file) {

@@ -1,5 +1,11 @@
 # Guide
 
+- **Start:** [tools](#tools), [runs](#runs), [approvals](#approvals), [limits](#limits), [tests](#test-an-agent)
+- **Go further:** [rules in code](#rules-in-code), [checked answers](#answers), [sub-agents](#sub-agents), [MCP](#mcp), [models](#models), [fixed workflows](#fixed-workflows)
+- **Run it for real:** [watch a run](#watch-a-run), [in production](#in-production)
+
+A run is a conversation with a goal. The agent asks the model, the policy decides on each tool call that comes back, the tools run, and their results go to the model, until it is done, needs a person or reaches a limit. Every step is written to the run's journal first, and a run is nothing but its journal. That is why it can stop and go on anywhere.
+
 ## Tools
 
 Say what a tool can change by how you start it. The effect decides what happens when no rule of the policy fits.
@@ -21,6 +27,7 @@ let search = Tool::read("search_orders", "Finds orders. Call it before you answe
 
 - The function gets input that fits the schema. It returns `Ok` with text, or `Err` with a reason that the model can act on.
 - `.field(name, schema, is_required)` takes any JSON Schema for one field, and `.schema(...)` for all of the input. [`schema.rs`](../src/schema.rs) lists the keywords that are checked. Others are ignored.
+- In the function, `input.text("order")`, `.integer(..)`, `.number(..)`, `.count(..)` and `.is(..)` give a field, or an empty value if an optional one is missing. `.at("address.city")` goes deeper.
 - `.repeatable()` says that doing it twice is the same as once. Then a run that crashed inside it repeats it without asking. Use it for calls with an idempotency key.
 - `.seconds(30)` is how long the model waits for the tool. Then it is told so, and the run goes on. Nothing can end your code from outside, so it goes on too, and may still take effect.
 - The model sees at most 100,000 bytes of a result, unless you set `max_tool_output`.
@@ -61,7 +68,7 @@ let outcome = run.say("Summarize the open orders.")?;
 let outcome = run.say("Now only those from Bern.")?;    // it knows what came before
 ```
 
-To show pictures too: `run.show("What is broken here?", &[Attachment::read("kettle.jpg")?])`. They stay in the journal.
+To show pictures or PDF documents too: `run.show("What is broken here?", &[Attachment::read("kettle.jpg")?])`. They stay in the journal. Not every server with the OpenAI format takes documents.
 
 An `Outcome` has the text, the JSON if you asked for it, what the run used, and one of these:
 
@@ -77,7 +84,7 @@ To go on later, also in another process or after a crash, open the journal and r
 let outcome = agent.start(Journal::open("run.jsonl")?)?.resume()?;
 ```
 
-`Journal::at` opens the file if there is one, and else starts it.
+`Journal::at` opens the file if there is one, and else starts it. Then `run.is_open()` says whether there is something to resume. [`desk.rs`](../examples/desk.rs) is built on these two, so it can be killed and started at any time.
 
 Build the agent as before. The journal has the conversation and all decisions, but not your tools, policy or limits. The limits stay those that the run began with. The policy is the present one: calls that were allowed but hadn't started are checked again.
 
@@ -118,6 +125,10 @@ The model is told why a call was refused. To ask at once instead:
 
 A sub-agent without an approver uses its caller's. If nobody can answer, it stops and tells its caller so.
 
+For an agent in a terminal, `terminal::approve` asks there and `terminal::show` prints the answer as it comes: `.approver(terminal::approve).on_event(terminal::show)`.
+
+With many runs in one folder, `cabasa waiting runs` lists all calls that wait, and `cabasa runs runs` each run with its state and its cost. `cabasa::review::runs` gives the same in code, for a page of your own.
+
 A call that a crash cut off waits too. To approve it runs it again, and to reject it doesn't. If you know what happened, say so in the reason.
 
 ## Limits
@@ -128,7 +139,9 @@ Limits::new().turns(30).tool_calls(100).tokens(500_000).dollars(2.50).seconds(90
 
 The defaults are 50 turns, 200 tool calls, 2,000,000 tokens, an hour, and no limit on money.
 
-Before each request, Cabasa sets aside the most that it can use: an estimate of what the model reads, and the longest answer. If that doesn't fit, the answer is made shorter, and if even 256 tokens don't fit, the run stops. After the answer, what wasn't used is free again.
+Before each request, Cabasa sets aside the most that it can use: an estimate of what the model reads, and the longest answer. If that would be more than half of the money left, the answer's room is made smaller, though not below 8,000 tokens while there is money for those. If even 256 tokens don't fit, the run stops. After the answer, what wasn't used is free again.
+
+If the process dies during a request, all that was set aside counts as used, since nobody knows what it cost. So give a run that has to outlive crashes several times what it usually needs.
 
 A limit on money needs the model's price. Cabasa knows those of current Claude models at list price. For others set `.price(...)`.
 
@@ -137,12 +150,14 @@ The provider counts tokens after the fact, so the estimate can be too low. Then 
 ### One budget for many runs
 
 ```rust
-let today = Budget::new(Limits::new().turns(10_000).tokens(50_000_000).dollars(25.0));
+let today = Budget::file("budget-2026-12-27.json").dollars(25.0);
 let agent = Agent::new(model).budget(&today).build()?;       // and others, with the same budget
-println!("${:.2}", today.used().cost as f64 / 1e6);
+println!("${:.2}", today.used()?.cost as f64 / 1e6);
 ```
 
-Each run keeps its own limits, and all of them together keep the budget, by the same proved core. While others hold what a run needs, it waits. Once the budget is used up, runs stop, and go on with `resume` under a new one. A budget counts turns, tokens and money. It lives in one process, so start the next one with what is left.
+Each run keeps its own limits, and all of them together keep the budget, by the same proved core. While others hold what a run needs, it waits. Once the budget is used up, runs stop, and go on with `resume` under a new one. A budget can limit `dollars`, `tokens` and `turns`, and what you don't set has no limit.
+
+`Budget::file` keeps the count in a file, for all processes and machines that use the same one, also after a restart. The disk needs working locks, as for journals. If a process dies during a request, its share is free for nobody, and counts as used after five minutes. `Budget::new()` lives in one process and needs no file.
 
 ## Sub-agents
 
@@ -154,7 +169,7 @@ let lead = Agent::new(strong_model)
     .build()?;
 ```
 
-The share is held from the lead's own limits before the sub-agent starts, and what is left comes back. So no tree of agents can use more than its root was given. Set a limit on tokens too, since the default share is as large as the default limit. Several sub-agents that one turn calls work in parallel.
+The share is held from the lead's own limits before the sub-agent starts, and what is left comes back. So no tree of agents can use more than its root was given. A sub-agent whose share is larger than what is left gets half of that, so its caller can still go on. Several sub-agents that one turn calls work in parallel.
 
 Each has a journal of its own beside the caller's, such as `run.3.1-1.jsonl` for call 3.1. The caller's journal has its last hash.
 
@@ -182,7 +197,17 @@ It starts with the first request and ends with the last of its tools. It gets `P
 
 Every tool counts as one that writes unless `reads` names it, since a server's own word on that can't be trusted. `pinned` refuses the server's tools if a name, description or schema has changed since you looked. To get the value, pin to `"0"` and read the error.
 
-Cabasa doesn't do the OAuth login itself, so pass a token. In a Rattle build only servers over HTTP work, since Rattle can't start programs.
+### Sign in
+
+| Who signs in | How |
+|---|---|
+| A person | `cabasa login https://mcp.example.com/mcp` once, and `.signed_in()` in the agent. It opens the server's own page, and renews the sign-in when it ends |
+| The program itself | `.machine(issuer, client_id, secret, scope)`, for a server that takes client credentials |
+| Something of yours | `.token(function)`, which is asked for each request, as for a store of secrets |
+
+This follows the protocol's rules for OAuth 2.1. The secret goes only to the issuer that you name, and tokens go only to their server, over HTTPS. A sign-in is kept in `~/.cabasa`, or in `CABASA_HOME`, in a file that only you can read. Windows has no such mode for a file, so there it is as safe as your profile's folder. If a server wants its clients registered beforehand, give the id: `cabasa login <url> <client id>`.
+
+In a Rattle build only servers over HTTP work, since Rattle can't start programs.
 
 ## Models
 
@@ -191,7 +216,9 @@ Anthropic::from_env("claude-opus-5-6")?.effort("high")
 OpenAi::new("http://localhost:11434/v1", "qwen3", "")          // any server with the chat completions format
 ```
 
-- For Claude, prompt caching is on. So is the beta that lets another Claude model answer where the first declines, which `.fallbacks(false)` turns off. Then such a turn costs what that model costs, while Cabasa counts the price of the one that you named.
+- For Claude, prompt caching is on: the tools and instructions are shared by all runs of an agent, and each run reads its own conversation from the cache. To profit, keep what changes, such as today's date, out of the instructions, and say it in the first message. `.cache_for_an_hour()` pays off where people often take longer than five minutes to answer.
+- `.fast()` gives answers faster for twice the price, with models that have it, such as `claude-opus-5-5`. `.effort("low")` makes answers both faster and cheaper, and is worth a try first.
+- Also on is the beta that lets another Claude model answer where the first declines, which `.fallbacks(false)` turns off. Then such a turn costs what that model costs, while Cabasa counts the price of the one that you named.
 - Claude Opus 5.6 needs 30 days of data retention at Anthropic. Organizations with zero retention can use `claude-opus-5-5`.
 - The longest answer is 64,000 tokens. Many local servers refuse that, so set `.max_tokens(4_000)` on the agent, and `.shorten_at(...)` too.
 - `Backup::new(first).then(second)` asks the second model when the first fails, and passes the first over for a minute. A limit on money counts the dearer price of the two.
@@ -222,7 +249,17 @@ let outcome = agent_with(model).run("Refund me")?;
 assert!(outcome.is_done());
 ```
 
-The real tools, policy, limits and journal run, and only the model is a script. With `Agent::with(Arc::new(script))` you keep a handle, and `script.seen()` gives what the model was sent.
+The real tools, policy, limits and journal run, and only the model is a script. A script costs nothing unless you give it a `.price(...)`. With `Agent::with(Arc::new(script))` you keep a handle, and `script.seen()` gives what the model was sent.
+
+When a real run went wrong, make it a test:
+
+```rust
+let model = Script::from_journal("runs/ticket-1042.jsonl", "")?;    // the same answers, with no model
+let outcome = agent_with(model).run("My kettle, order 1042, came broken.")?;
+assert!(matches!(outcome.status, Status::Paused(_)));                // now the new policy holds it back
+```
+
+The tools do run again, so give the agent ones that are safe in a test.
 
 To compare models or instructions, run the same cases through each and count. That is an ordinary loop:
 

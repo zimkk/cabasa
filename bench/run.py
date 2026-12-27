@@ -1,6 +1,6 @@
-"""Compares Cabasa with LangGraph and a loop by hand, all against bench/mock.rs.
+"""Compares Cabasa with LangGraph, Pydantic AI and a loop by hand, all against bench/mock.rs.
 
-`python bench/run.py`, with a Python that has langgraph and langchain-anthropic. Build first:
+`python bench/run.py`, with a Python that has langgraph, langchain-anthropic and pydantic-ai-slim[anthropic]. Build first:
 `cargo build --release --examples`. Prints a Markdown table of medians.
 """
 
@@ -37,6 +37,7 @@ def agents(url, turns, runs):
         "Loop by hand, Python SDK": [sys.executable, f"{here}/plain_agent.py", *args],
         "LangGraph": [sys.executable, f"{here}/langgraph_agent.py", *args],
         "LangGraph, checkpoints in memory": [sys.executable, f"{here}/langgraph_agent.py", *args, "memory"],
+        "Pydantic AI": [sys.executable, f"{here}/pydantic_agent.py", *args],
     }
 
 

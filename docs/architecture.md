@@ -19,9 +19,10 @@
 | [`journal.rs`](../src/journal.rs) | Writes, checks and locks the record |
 | [`policy.rs`](../src/policy.rs), [`schema.rs`](../src/schema.rs) | Judge a call |
 | [`models/`](../src/models) | Translate for each provider |
-| [`budget.rs`](../src/budget.rs) | One ledger of the kernel for many runs |
+| [`budget.rs`](../src/budget.rs) | One ledger of the kernel for many runs, in memory or in a file |
 | [`trace.rs`](../src/trace.rs) | Turns a journal into an OpenTelemetry trace |
-| [`mcp.rs`](../src/mcp.rs), [`process.rs`](../src/process.rs) | Tools of MCP servers, and those of them that are programs |
+| [`mcp.rs`](../src/mcp.rs), [`process.rs`](../src/process.rs), [`oauth.rs`](../src/oauth.rs) | Tools of MCP servers, those of them that are programs, and signing in |
+| [`review.rs`](../src/review.rs) | Lists runs, and answers calls that wait, without the agent |
 | [`http.rs`](../src/http.rs), [`tls.rs`](../src/tls.rs) | The network. `tls.rs` has the only `unsafe` code |
 
 ## A step

@@ -32,6 +32,15 @@ jobs:
         env:
           CABASA_MCP_PYTHON: /tmp/mcp/bin/python
 
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # The runner has OpenSSL.
+      - run: cargo test --workspace --quiet
+
   oldest-rust:
     runs-on: ubuntu-latest
     timeout-minutes: 15

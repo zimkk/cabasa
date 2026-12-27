@@ -251,6 +251,7 @@ fn files_are_searched_and_edited() {
 
     let found = go("find_text", r#"{"text":"kettle","path":"."}"#);
     assert_eq!(found, ("a.txt:2: kettle\nsub/b.txt:1: a kettle".to_string(), false));
+    assert_eq!(go("find_text", r#"{"text":"two","path":"a.txt"}"#).0, "a.txt:3: two two");
     assert_eq!(go("find_text", r#"{"text":"pan","path":"sub"}"#).0, "nothing found");
     assert!(go("find_text", r#"{"text":"kettle","path":"out"}"#).1);
     assert_eq!(go("read_file", r#"{"path":"a.txt","from":2,"lines":1}"#).0, "kettle");

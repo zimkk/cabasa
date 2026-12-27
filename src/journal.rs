@@ -105,8 +105,11 @@ impl Journal {
         let lock = crate::lock::take(&file, path)?;
         let (records, whole, is_cut) = load(&mut file, path, key)?;
         if is_cut {
-            file.set_len(whole).map_err(|error| format!("can't mend {}: {}", path, error))?;
-            file.sync_data().map_err(|error| format!("can't mend {}: {}", path, error))?;
+            // Windows wants more than the right to append for this, so it takes another handle.
+            let whole_file = OpenOptions::new().write(true).open(path);
+            let whole_file = whole_file.map_err(|error| format!("can't mend {}: {}", path, error))?;
+            whole_file.set_len(whole).map_err(|error| format!("can't mend {}: {}", path, error))?;
+            whole_file.sync_data().map_err(|error| format!("can't mend {}: {}", path, error))?;
         }
         let (path, key) = (path.to_string(), key.as_bytes().to_vec());
         Ok(Journal { file: Some(file), _lock: lock, path: path, key: key, records: records })
