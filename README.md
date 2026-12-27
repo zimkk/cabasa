@@ -55,12 +55,14 @@ cargo run --bin cabasa -- verify offline.jsonl               # check the whole r
 Then start your own. It comes with a chat, two tools, a journal and a test:
 
 ```sh
-cargo install --path .
+cargo install cabasa                                         # or from this folder: cargo install --path .
 cabasa new hello && cd hello
 cargo test                                                   # still no key
 export ANTHROPIC_API_KEY=...
 cargo run
 ```
+
+For a project that you have already, `cargo add cabasa` is enough.
 
 ## Grow with it
 

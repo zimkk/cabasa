@@ -6,7 +6,7 @@ license = "Apache-2.0"
 rust-version = "1.89"
 repository = "https://github.com/zimkk/cabasa"
 readme = "README.md"
-include = ["/rust", "/src", "/specs", "/proofs", "/README.md"]
+include = ["/rust", "/src", "/specs", "/proofs", "/README.md", "/LICENSE"]
 description = "Cabasa's safety core: budgets, verdicts and the life of a tool call"
 
 [lib]
