@@ -16,6 +16,10 @@ permissions:
 
 jobs:
   live:
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ${{ fromJSON(inputs.model && format('["{0}"]', inputs.model) || '["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -25,5 +29,5 @@ jobs:
       - run: cargo build --release --example live
       - run: target/release/examples/live "$MODEL"
         env:
-          MODEL: ${{ inputs.model || 'claude-opus-5-6' }}
+          MODEL: ${{ matrix.model }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

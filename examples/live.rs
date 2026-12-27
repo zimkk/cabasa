@@ -1,4 +1,4 @@
-//! Tries every part of Cabasa that a real model has to agree with. It costs a few cents, and $1 at the very most.
+//! Tries every part of Cabasa that a real model has to agree with. It costs a few cents, and about $1 at the very most.
 //!
 //! `ANTHROPIC_API_KEY=... cargo run --example live [model]`, or for a server with the OpenAI format:
 //! `OPENAI_BASE_URL=https://api.openai.com/v1 OPENAI_API_KEY=... cargo run --example live <model>`
@@ -111,6 +111,18 @@ fn approval(model: Arc<dyn Model>) -> Result<Costs, String> {
     expect(outcome.is_done() && outcome.text.contains("7731"), "it didn't go on after the approval", &outcome)
 }
 
+fn helper(model: Arc<dyn Model>) -> Result<Costs, String> {
+    let shelf = Tool::read("shelf", "Says on which shelf an item is.")
+        .text("item", "The item")
+        .runs(|_| Ok("shelf 6203".to_string()));
+    let clerk = agent(model.clone()).name("clerk").tool(shelf).build()?;
+    let share = Limits::new().turns(4).tokens(50_000).dollars(0.07);
+    let lead = agent(model).tool(Tool::agent("clerk", "Knows the warehouse. Give it one question.", clerk, share));
+    let outcome = lead.build()?.run("Ask the clerk on which shelf the kettles are, and tell me.")?;
+    let is_right = outcome.is_done() && outcome.text.contains("6203") && outcome.used.turns >= 4;
+    expect(is_right, "the sub-agent wasn't used", &outcome)
+}
+
 fn shorten(model: Arc<dyn Model>) -> Result<Costs, String> {
     let count = Arc::new(AtomicU64::new(0));
     let inner = count.clone();
@@ -151,11 +163,12 @@ fn stop(model: Arc<dyn Model>) -> Result<Costs, String> {
 fn main() -> Result<(), String> {
     let model = model(std::env::args().nth(1))?;
     println!("Cabasa {} with {}\n", env!("CARGO_PKG_VERSION"), model.name());
-    let checks: [(&str, Check); 6] = [
+    let checks: [(&str, Check); 7] = [
         ("streams an answer", text),
         ("calls two tools and uses their results", tools),
         ("gives JSON that fits a schema", output),
         ("waits for approval, and goes on in a new run", approval),
+        ("hands a question to a sub-agent", helper),
         ("shortens a long conversation and keeps the facts", shorten),
         ("stops in the middle of an answer", stop),
     ];

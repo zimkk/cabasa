@@ -11,7 +11,7 @@ Most agent frameworks treat a budget or an approval as a feature of the loop. In
 
 [docs/safety.md](docs/safety.md) says exactly what is proved, what is only tested, and what you have to trust.
 
-> **Status: 0.1, a first version.** Rattle itself is a research preview, and its authors say not to deploy it. @@LIVE@@ Try it, but don't hand it anything that matters yet.
+> **Status: 0.1, a first version.** Rattle itself is a research preview, and its authors say not to deploy it. Cabasa has been tested against the real Claude API, but nobody has used it in earnest. Try it, but don't hand it anything that matters yet.
 
 ## Try it in a minute
 
