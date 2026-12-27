@@ -77,7 +77,7 @@ fn main() -> Result<(), String> {
 | **Traces** | A journal turns into an OpenTelemetry trace, at no cost to the run |
 | **Tests** | `Script` stands in for a model, so agents can be tested offline |
 
-There are no dependencies but OpenSSL, no code generation and no runtime. The command line tool is one file of about 450 KB.
+There are no dependencies but OpenSSL, no code generation and no runtime. The command line tool is one file of about 530 KB.
 
 ## How fast it is
 
